@@ -133,6 +133,15 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE hosts ADD COLUMN ssh_settings TEXT;
     "#,
+    // A host can take its sign in from a password manager instead of from
+    // what DeskVNC saved itself. The column says which item: a JSON blob of
+    // provider id, item id and the item's name for display. It holds no
+    // secret, and it is NULL for every existing row, which is exactly what
+    // they mean: nothing about a host that never chose a password manager
+    // changes.
+    r#"
+    ALTER TABLE hosts ADD COLUMN credential_source TEXT;
+    "#,
 ];
 
 /// The canonical form of a host address, for deciding whether two spellings
@@ -261,9 +270,10 @@ impl Store {
                 security_pref, quality_pref, color_depth, scaling_mode, keyboard_mode,
                 passthrough, view_only, ssh_tunnel, wol_mac, wol_broadcast, network_id,
                 cert_pin, has_password, thumbnail_at, last_connected, connect_count,
-                created_at, updated_at, protocol, rdp_settings, ssh_settings
+                created_at, updated_at, protocol, rdp_settings, ssh_settings,
+                credential_source
              ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,
-                       ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)
+                       ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29)
              ON CONFLICT(id) DO UPDATE SET
                 friendly_name=excluded.friendly_name, address=excluded.address,
                 port=excluded.port, group_id=excluded.group_id, os_hint=excluded.os_hint,
@@ -277,7 +287,8 @@ impl Store {
                 thumbnail_at=excluded.thumbnail_at, last_connected=excluded.last_connected,
                 connect_count=excluded.connect_count, updated_at=excluded.updated_at,
                 protocol=excluded.protocol, rdp_settings=excluded.rdp_settings,
-                ssh_settings=excluded.ssh_settings",
+                ssh_settings=excluded.ssh_settings,
+                credential_source=excluded.credential_source",
             params![
                 profile.id,
                 profile.friendly_name,
@@ -311,6 +322,7 @@ impl Store {
                 profile.protocol,
                 profile.rdp_settings,
                 profile.ssh_settings,
+                profile.credential_source,
             ],
         )?;
         tx.execute("DELETE FROM host_tags WHERE host_id = ?1", [&profile.id])?;
@@ -899,6 +911,7 @@ fn host_from_row(row: &Row<'_>) -> rusqlite::Result<HostProfile> {
             .unwrap_or_else(|| ProtocolKind::Vnc.as_str().to_string()),
         rdp_settings: row.get("rdp_settings")?,
         ssh_settings: row.get("ssh_settings")?,
+        credential_source: row.get("credential_source")?,
     })
 }
 
@@ -972,6 +985,7 @@ mod tests {
                 ("hosts", "protocol"),
                 ("hosts", "rdp_settings"),
                 ("hosts", "ssh_settings"),
+                ("hosts", "credential_source"),
                 ("history", "protocol"),
             ] {
                 let found: i64 = conn
@@ -994,6 +1008,37 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v as usize, MIGRATIONS.len());
+    }
+
+    /// The link to a password manager item is stored and read back verbatim,
+    /// can be cleared again, and is absent on a host that never had one.
+    #[test]
+    fn a_credential_source_round_trips_and_clears() {
+        let (_dir, store) = temp_store();
+        let mut host = sample_host("Front desk", "10.0.0.7");
+        store.save_host(&host).unwrap();
+        assert_eq!(
+            store.get_host(&host.id).unwrap().unwrap().credential_source,
+            None
+        );
+
+        let blob = r#"{"provider":"bitwarden","itemId":"abc-123","itemName":"Front desk"}"#;
+        host.credential_source = Some(blob.into());
+        store.save_host(&host).unwrap();
+        let got = store.get_host(&host.id).unwrap().unwrap();
+        assert_eq!(got.credential_source.as_deref(), Some(blob));
+        let source = crate::CredentialSource::parse(got.credential_source.as_deref())
+            .unwrap()
+            .unwrap();
+        assert_eq!(source.provider, "bitwarden");
+        assert_eq!(source.item_id, "abc-123");
+
+        host.credential_source = None;
+        store.save_host(&host).unwrap();
+        assert_eq!(
+            store.get_host(&host.id).unwrap().unwrap().credential_source,
+            None
+        );
     }
 
     #[test]
@@ -1664,7 +1709,8 @@ mod tests {
         );
         // Bump deliberately when a migration is added, so that adding one
         // is a decision recorded here rather than a silent schema drift.
-        assert_eq!(MIGRATIONS.len(), 4);
+        // 5: `hosts.credential_source`, the link to a password manager item.
+        assert_eq!(MIGRATIONS.len(), 5);
 
         let got = store
             .get_host("host-uuid-1")

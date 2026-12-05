@@ -90,6 +90,18 @@ pub struct HostProfile {
     /// predating this field would fail every save with "invalid args".
     #[serde(default)]
     pub ssh_settings: Option<String>,
+
+    /// Which password manager item this host signs in with, as JSON
+    /// (`{provider, itemId, itemName}`), or `None` for a host that uses what
+    /// DeskVNC saved itself.
+    ///
+    /// An id and a display name, never a secret: the login is fetched from
+    /// the password manager when a session connects. Opaque to the store on
+    /// the same terms as [`HostProfile::rdp_settings`];
+    /// [`crate::CredentialSource::parse`] is the typed reader. `serde(default)`
+    /// for the same reason too: an older webview omits the field.
+    #[serde(default)]
+    pub credential_source: Option<String>,
 }
 
 impl HostProfile {
@@ -148,6 +160,7 @@ impl Default for HostProfile {
             protocol: vnc_protocol(),
             rdp_settings: None,
             ssh_settings: None,
+            credential_source: None,
         }
     }
 }

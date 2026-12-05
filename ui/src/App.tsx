@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { SettingsProvider, useSettings } from "./state/SettingsContext";
 import { ToastProvider } from "./state/ToastContext";
 import { CredentialUnlockHost } from "./components/CredentialUnlock";
+import { ProviderUnlockHost } from "./components/PasswordSource";
 import { HostsProvider } from "./state/HostsContext";
 import { DiscoveryProvider } from "./state/DiscoveryContext";
 import { SessionsProvider } from "./state/SessionsContext";
@@ -62,6 +63,9 @@ function SessionWindow(): ReactNode {
   return (
     <>
       <Session />
+      {/* A session in a window of its own is where a locked vault is found
+          out, so it is where the master password is asked for. */}
+      <ProviderUnlockHost />
       {aboutOpen ? <About onClose={() => setAboutOpen(false)} /> : null}
     </>
   );
@@ -102,6 +106,7 @@ export default function App(): ReactNode {
                   <TabsProvider>
                     <MainShell />
                     <CredentialUnlockHost />
+                    <ProviderUnlockHost />
                     <ToastShelf />
                   </TabsProvider>
                 </AgentActivityProvider>

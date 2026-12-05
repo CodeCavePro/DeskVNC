@@ -8,6 +8,61 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 While the version stays below 1.0, minor releases may contain breaking changes
 to stored data and to the IPC contract between the Rust core and the frontend.
 
+## [Unreleased]
+
+### Added
+
+* A host can sign in with a login kept in a password manager instead of one
+  saved in DeskVNC. Under "Password from" in the host editor, choose
+  Bitwarden, search for the item and pick it. The host stores only which item
+  it is; the user name and password are read from the vault each time you
+  connect, so a password changed in Bitwarden is the one that is used. This
+  works for VNC, RDP and SSH hosts that sign in with a password, and for the
+  Files panel of an SSH host that does. A link on any other host (a key or an
+  agent for SSH, a Boundary computer) is not followed, however it was saved.
+* Bitwarden is reached through its command line client, `bw`, which has to be
+  installed and signed in once with `bw login`. DeskVNC asks for the master
+  password when a linked host needs it and keeps the vault unlocked until the
+  app closes or you lock it under Preferences, Security. The master password
+  is handed to `bw` and is not saved.
+* 1Password is listed under Preferences, Security and in the host editor as
+  not available yet. It is there so the app already works with more than one
+  password manager; the implementation follows.
+* Unlocking or locking a password manager in one window shows in every
+  window: Preferences and the host editor no longer keep saying "locked"
+  after the master password was given in a session window.
+* SSH hosts, tunnels and the Files panel that sign in with an agent find the
+  SSH agent built into the Bitwarden desktop app on macOS and Linux without
+  `SSH_AUTH_SOCK` being set, which an app opened from the Dock or a desktop
+  menu never has. It is looked for at `~/.bitwarden-ssh-agent.sock` and at
+  the places the App Store, Flatpak and Snap builds put it, after any agent
+  `SSH_AUTH_SOCK` names, so an agent you chose is still asked first. On
+  Windows nothing changes in where it looks: Bitwarden serves the OpenSSH
+  agent pipe DeskVNC already uses, once the Windows service "OpenSSH
+  Authentication Agent" is disabled so that Bitwarden can have it.
+* Every agent that is there is asked in turn, where only the first one found
+  used to be. On Windows a Pageant holding the right key is now reached even
+  when the OpenSSH agent is running with no keys in it.
+
+### Fixed
+
+* An RSA key held by an SSH agent signs in. The signature was requested as
+  `ssh-rsa` (SHA-1), which current OpenSSH servers refuse and Bitwarden's
+  agent will not produce. It now uses the SHA-2 signature the server asks
+  for.
+* A missing or locked SSH agent is reported as that, with the agents that
+  were tried, and no longer as a wrong password or a refused connection.
+  Reconnecting after it no longer asks for a password.
+* An SSH agent that holds the right key and does not sign with it (its
+  approval request was denied, or it is locked) says so, instead of saying
+  there is no agent and to start one.
+* An SSH agent that never answers ends the sign in after a wait instead of
+  hanging it for good.
+
+### Not yet
+
+* The phone app does not read password managers.
+
 ## [0.36.2] (2026-11-14)
 
 ### Fixed

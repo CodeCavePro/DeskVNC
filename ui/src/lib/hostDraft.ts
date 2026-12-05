@@ -51,6 +51,25 @@ export function portWasTouched(host: HostProfile | null | undefined): boolean {
 }
 
 /**
+ * Whether a host can take its sign in from a password manager item.
+ *
+ * A vault item is a user name and a password. A Boundary computer has
+ * neither, and an SSH host that signs in with a key or an agent has no
+ * account password: the secret box there is the key's passphrase, which is a
+ * different thing and stays in DeskVNC's own store. Saving a host clears a
+ * link that no longer applies, so switching an SSH host from a password to a
+ * key cannot leave a vault password to be offered as a passphrase.
+ */
+export function vaultLinkApplies(
+  protocol: ProtocolKind,
+  sshAuth: string | null | undefined,
+): boolean {
+  if (protocol === "boundary") return false;
+  if (protocol === "ssh") return sshAuth === "password";
+  return true;
+}
+
+/**
  * Whether a VNC host's security type signs in with an account name.
  *
  * RFB is mostly password only, but not always. Apple's Screen Sharing auth

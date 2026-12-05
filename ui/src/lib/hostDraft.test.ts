@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   portOnProtocolChange,
   portWasTouched,
+  vaultLinkApplies,
   vncCredentialPayload,
   vncTakesUsername,
 } from "./hostDraft";
@@ -152,5 +153,37 @@ describe("the VNC user name through the host draft", () => {
   it("hides the field once the host is switched to a password only type", () => {
     const d = { ...draftFromHost(mac), securityPref: "vncauth" };
     expect(vncTakesUsername(d.securityPref, d.osHint)).toBe(false);
+  });
+});
+
+describe("vaultLinkApplies", () => {
+  it("offers a password manager item where the host signs in with a password", () => {
+    expect(vaultLinkApplies("vnc", undefined)).toBe(true);
+    expect(vaultLinkApplies("rdp", null)).toBe(true);
+    expect(vaultLinkApplies("ssh", "password")).toBe(true);
+  });
+
+  it("does not where the secret is a key's passphrase, or there is none", () => {
+    // The box is the passphrase there. A vault password offered as one
+    // would be the wrong secret for the right slot.
+    expect(vaultLinkApplies("ssh", "key-file")).toBe(false);
+    expect(vaultLinkApplies("ssh", "agent")).toBe(false);
+    expect(vaultLinkApplies("ssh", undefined)).toBe(false);
+    expect(vaultLinkApplies("boundary", undefined)).toBe(false);
+  });
+});
+
+describe("a linked host through the host draft", () => {
+  const link = '{"provider":"bitwarden","itemId":"abc-123","itemName":"Front desk"}';
+
+  it("does not claim a keychain secret on the strength of the link", () => {
+    // Saved linked, so the stored flag is true ("will not ask") with nothing
+    // in the keychain. The editor's hints read the draft's flag as "a secret
+    // is saved in your keychain", which only the keychain can say.
+    const linked = draftFromHost({ ...blankHostProfile("rdp"), id: "h1", hasPassword: true, credentialSource: link });
+    expect(linked.credentialSource?.itemId).toBe("abc-123");
+    expect(linked.hasPassword).toBe(false);
+    // An unlinked host still takes the flag as it is stored.
+    expect(draftFromHost({ ...blankHostProfile("rdp"), id: "h2", hasPassword: true }).hasPassword).toBe(true);
   });
 });

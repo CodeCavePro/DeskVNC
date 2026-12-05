@@ -10,6 +10,7 @@ pub mod discovery;
 pub mod files;
 pub mod hosts;
 pub mod menu;
+pub mod providers;
 pub mod rdpfile;
 pub mod session;
 pub mod ssh;

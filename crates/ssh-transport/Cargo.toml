@@ -30,4 +30,5 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
+tempfile = { workspace = true }
 serde_json = { workspace = true }

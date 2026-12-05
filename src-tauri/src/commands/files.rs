@@ -304,17 +304,35 @@ pub async fn files_connect(
         disconnect_entry(&state, &session_id).await;
     }
 
-    let auth = build_auth(
-        &app,
-        config.auth,
-        config.key_path.as_deref(),
-        config.profile_id.as_deref(),
-    )
-    .await?;
+    // A saved SSH host that signs in from a password manager item signs in
+    // with that item here too, as its terminal does. Only for the panel's
+    // "stored" sign in: a key file or an agent the person chose is theirs.
+    let linked = if config.auth == AuthKind::Stored {
+        vault_ssh_login(&app, window.label(), config.profile_id.as_deref()).await?
+    } else {
+        None
+    };
+    let (auth, vault_user) = match linked {
+        Some(login) => vault_sign_in(login),
+        None => (
+            build_auth(
+                &app,
+                config.auth,
+                config.key_path.as_deref(),
+                config.profile_id.as_deref(),
+            )
+            .await?,
+            None,
+        ),
+    };
     // An empty username means "same user as here", the overwhelmingly common
     // case for a personal machine, and better than making the user retype it.
+    // A vault item's user name comes before that, as it does in the terminal.
     let username = if config.username.trim().is_empty() {
-        local_username()?
+        match vault_user {
+            Some(user) => user,
+            None => local_username()?,
+        }
     } else {
         config.username.clone()
     };
@@ -984,14 +1002,39 @@ async fn agent_sidecar(app: &AppHandle, session_id: &str) -> Result<Arc<FilesEnt
     };
 
     let (auth_kind, key_path) = sidecar_sign_in(ssh_settings.as_deref());
-    let auth = build_auth(app, auth_kind, key_path.as_deref(), profile_id.as_deref())
-        .await
-        .map_err(FileRefusal::unavailable)?;
-    // The user saved on the host, as its terminal signs in, and otherwise
-    // the same user as here.
-    let username = match stored_ssh_user(app, profile_id.as_deref()).await {
-        Some(user) => user,
-        None => local_username().map_err(FileRefusal::unavailable)?,
+    // A host linked to a password manager item signs in with that item, the
+    // way its terminal does. Before this the sidecar took the user name the
+    // keychain held from before the link, and the agent, so a host whose
+    // terminal signed in as the vault's `ops` had its files opened as
+    // somebody else, or not at all.
+    let linked = if auth_kind == AuthKind::Stored {
+        vault_ssh_login(app, &window_label, profile_id.as_deref())
+            .await
+            .map_err(FileRefusal::unavailable)?
+    } else {
+        None
+    };
+    let (auth, username) = match linked {
+        Some(login) => {
+            let (auth, user) = vault_sign_in(login);
+            let username = match user {
+                Some(user) => user,
+                None => local_username().map_err(FileRefusal::unavailable)?,
+            };
+            (auth, username)
+        }
+        None => {
+            let auth = build_auth(app, auth_kind, key_path.as_deref(), profile_id.as_deref())
+                .await
+                .map_err(FileRefusal::unavailable)?;
+            // The user saved on the host, as its terminal signs in, and
+            // otherwise the same user as here.
+            let username = match stored_ssh_user(app, profile_id.as_deref()).await {
+                Some(user) => user,
+                None => local_username().map_err(FileRefusal::unavailable)?,
+            };
+            (auth, username)
+        }
     };
     let cfg = FileTransferConfig {
         ssh: SshConfig {
@@ -1086,6 +1129,67 @@ fn sidecar_sign_in(ssh_settings: Option<&str>) -> (AuthKind, Option<String>) {
         (SshAuthKind::KeyFile, Some(path)) => (AuthKind::KeyFile, Some(path)),
         _ => (AuthKind::Agent, None),
     }
+}
+
+/// Whether a file transfer may sign in with this profile's vault item.
+///
+/// Only an SSH host's: a file transfer is an SSH sign in, and the item a VNC
+/// or RDP host is linked to is that protocol's account, not the machine's SSH
+/// one. Within SSH, the shell's own rule for links (`link_applies`) decides.
+fn files_may_use_link(profile: &vnc_store::HostProfile) -> bool {
+    profile.protocol_kind() == Some(vnc_store::ProtocolKind::Ssh)
+        && vnc_store::CredentialSource::is_linked(profile.credential_source.as_deref())
+        && vnc_store::link_applies(profile)
+}
+
+/// The vault item's sign in for a file transfer to `profile_id`, or `None`
+/// when that host does not sign in from a password manager.
+///
+/// An error is the connect's error, for the reason `linked_credentials`
+/// gives: a host linked to an item that cannot be read must not quietly sign
+/// in with something else. A locked vault asks for its master password in
+/// `window_label`, the window the file transfer belongs to.
+async fn vault_ssh_login(
+    app: &AppHandle,
+    window_label: &str,
+    profile_id: Option<&str>,
+) -> Result<Option<vnc_store::StoredCredentials>, String> {
+    let Some(profile_id) = profile_id else {
+        return Ok(None);
+    };
+    let Some(state) = app.try_state::<crate::state::AppState>() else {
+        return Ok(None);
+    };
+    let store = state.store.clone();
+    let lookup = profile_id.to_string();
+    let profile = super::blocking(move || store.get_host(&lookup)).await?;
+    match profile {
+        Some(profile) if files_may_use_link(&profile) => {
+            super::providers::linked_credentials(
+                app,
+                window_label,
+                &profile,
+                vnc_store::ProtocolKind::Ssh,
+            )
+            .await
+        }
+        _ => Ok(None),
+    }
+}
+
+/// How a file transfer signs in from a vault item: its password, and its user
+/// name when it has one (none means "the same user as here", as everywhere
+/// else). An item with no password leaves the agent, which is what a host
+/// with nothing saved has always fallen back to. Nothing comes from the
+/// keychain: what it holds for a linked host is the account from before the
+/// link.
+fn vault_sign_in(login: vnc_store::StoredCredentials) -> (SshAuth, Option<String>) {
+    let user = login.ssh_user.filter(|user| !user.trim().is_empty());
+    let auth = match login.ssh_password {
+        Some(password) => SshAuth::Password(password),
+        None => SshAuth::Agent,
+    };
+    (auth, user)
 }
 
 /// The SSH user saved for a host profile, when somebody typed one.
@@ -1299,6 +1403,67 @@ fn now_secs() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    fn host(protocol: &str, ssh_settings: Option<&str>, linked: bool) -> vnc_store::HostProfile {
+        vnc_store::HostProfile {
+            protocol: protocol.into(),
+            ssh_settings: ssh_settings.map(str::to_string),
+            credential_source: linked.then(|| {
+                r#"{"provider":"bitwarden","itemId":"0e9a1c2e-1111-4222-8333-444455556666"}"#
+                    .to_string()
+            }),
+            ..vnc_store::HostProfile::default()
+        }
+    }
+
+    /// Finding: the file transfer for a linked SSH host signed in with the
+    /// keychain's pre-link account. It now takes the vault item's.
+    #[test]
+    fn a_linked_ssh_host_with_password_sign_in_uses_its_vault_item_for_files() {
+        let password = Some(r#"{"v":1,"auth":"password"}"#);
+        assert!(files_may_use_link(&host("ssh", password, true)));
+        assert!(!files_may_use_link(&host("ssh", password, false)));
+    }
+
+    /// A VNC or RDP host's item is that protocol's account, never the SSH one
+    /// a file transfer needs; and an SSH host signing in with a key or the
+    /// agent has no use for a vault password.
+    #[test]
+    fn no_other_host_lends_its_vault_item_to_a_file_transfer() {
+        assert!(!files_may_use_link(&host("vnc", None, true)));
+        assert!(!files_may_use_link(&host("rdp", None, true)));
+        assert!(!files_may_use_link(&host("ssh", None, true)));
+        assert!(!files_may_use_link(&host(
+            "ssh",
+            Some(r#"{"v":1,"auth":"key-file","keyPath":"~/.ssh/id"}"#),
+            true
+        )));
+    }
+
+    #[test]
+    fn a_vault_item_gives_the_file_transfer_its_user_and_password() {
+        let login = vnc_store::VaultLogin {
+            username: Some("ops".into()),
+            password: Some("hunter2".into()),
+        }
+        .into_stored(vnc_store::ProtocolKind::Ssh);
+        let (auth, user) = vault_sign_in(login);
+        assert_eq!(user.as_deref(), Some("ops"));
+        assert!(matches!(auth, vnc_files::SshAuth::Password(p) if p == "hunter2"));
+    }
+
+    /// No user name in the item means the local user, as everywhere else, and
+    /// never the one the keychain held from before the link; no password
+    /// means the agent.
+    #[test]
+    fn a_vault_item_without_a_user_or_password_borrows_nothing_from_the_keychain() {
+        let login = vnc_store::StoredCredentials {
+            ssh_user: Some("  ".into()),
+            ..Default::default()
+        };
+        let (auth, user) = vault_sign_in(login);
+        assert_eq!(user, None);
+        assert!(matches!(auth, vnc_files::SshAuth::Agent));
+    }
     use super::*;
 
     #[test]

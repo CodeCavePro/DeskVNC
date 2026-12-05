@@ -1344,9 +1344,48 @@ pub async fn connect_session(
         if !with_password {
             tracing::info!(profile = %pid, "ignoring the stored password for this attempt");
         }
+        // A host linked to a password manager item signs in with that item.
+        // It is fetched now, in Rust, and laid over whatever the keychain
+        // holds for this host, so an SSH key passphrase or an RD Gateway
+        // password saved here still applies.
+        //
+        // The vault is not read when the caller asked to be prompted: that
+        // request means "not the saved password", and the vault's is the
+        // saved password of a linked host. The host is still linked, though.
+        // What the keychain holds for it is the account from before the
+        // link, and that must not come back as the user name and domain the
+        // prompt opens with (or as the account an SSH key is tried for). So
+        // an empty sign in is laid over it, which drops the keychain's the
+        // same way a fetched item does.
+        let linked = match &profile {
+            Some(profile) if with_password => {
+                super::providers::linked_credentials(&app, window.label(), profile, kind).await?
+            }
+            Some(profile)
+                if vnc_store::CredentialSource::is_linked(profile.credential_source.as_deref())
+                    && vnc_store::link_applies(profile) =>
+            {
+                Some(vnc_store::StoredCredentials::default())
+            }
+            _ => None,
+        };
         let credentials = state.credentials.clone();
         let lookup = pid.clone();
-        match super::blocking(move || credentials.load(&lookup)).await {
+        let loaded = super::blocking(move || credentials.load(&lookup)).await;
+        let loaded = match (loaded, linked) {
+            (Ok(stored), Some(linked)) => {
+                // Only what the vault item has no slot for is kept from the
+                // keychain; see `without_sign_in`.
+                let base = stored.map(|saved| super::providers::without_sign_in(saved, kind));
+                Ok(Some(vnc_store::overlay_credentials(base, &linked)))
+            }
+            (Err(e), Some(linked)) => {
+                tracing::warn!("could not load stored credentials beside the linked item: {e}");
+                Ok(Some(linked))
+            }
+            (loaded, None) => loaded,
+        };
+        match loaded {
             Ok(Some(stored)) => {
                 // The profile's configured domain wins over the stored one:
                 // the blob is where a domain typed at a prompt lands, the

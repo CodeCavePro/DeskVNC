@@ -40,7 +40,14 @@ import {
   sshListWslDistros,
 } from "../lib/tauri";
 import { MOCK_LOCAL_KEYS, useMockData } from "../lib/mock";
-import { portOnProtocolChange, portWasTouched, vncTakesUsername } from "../lib/hostDraft";
+import {
+  portOnProtocolChange,
+  portWasTouched,
+  vaultLinkApplies,
+  vncTakesUsername,
+} from "../lib/hostDraft";
+import { parseCredentialSource, type CredentialSource } from "../lib/secretProviders";
+import { PasswordSourceField } from "./PasswordSource";
 import { parseConnectTarget } from "../lib/address";
 import { Dialog, Select } from "./primitives";
 import { IconChevronDown, IconChevronRight } from "./icons";
@@ -57,6 +64,11 @@ export interface HostDraft {
   osHint: OsHint;
   password: string;
   hasPassword: boolean;
+  /**
+   * The password manager item this host signs in with, or `null` for a host
+   * that uses what DeskVNC saved itself. An id and a name, never a secret.
+   */
+  credentialSource: CredentialSource | null;
   securityPref: string | null;
   qualityPref: QualityPreset;
   scalingMode: ScalingMode;
@@ -146,7 +158,14 @@ export function draftFromHost(h: HostProfile | null, prefill?: Partial<HostDraft
     tagIds: h?.tags ?? [],
     osHint: h?.osHint ?? prefill?.osHint ?? "unknown",
     password: "",
-    hasPassword: h?.hasPassword ?? false,
+    // On a linked host the stored flag means "will not ask", which the link
+    // makes true with nothing in the keychain. In this dialog the flag is
+    // "a secret is saved in your keychain, leave the box blank to keep it",
+    // and that sentence appeared, untrue, as soon as such a host was set
+    // back to "Saved in DeskVNC". So it starts false here, and the keychain,
+    // which the effect below asks, is what raises it.
+    hasPassword: h?.credentialSource ? false : (h?.hasPassword ?? false),
+    credentialSource: parseCredentialSource(h?.credentialSource),
     securityPref: h?.securityPref ?? null,
     qualityPref: h?.qualityPref ?? "auto",
     scalingMode: h?.scalingMode ?? "aspect-fit",
@@ -250,7 +269,8 @@ const SSH_AUTH_CHOICES: ReadonlyArray<readonly [SshAuthKind, string]> = [
 const SSH_AUTH_HINT: Record<SshAuthKind, string> = {
   password: "The password for your account on that computer, kept in your system keychain.",
   "key-file": "A private key on this computer. It is read when you connect and never leaves this machine.",
-  agent: "Uses your running ssh-agent, Pageant, or the Windows OpenSSH pipe. Stores nothing.",
+  agent:
+    "Uses your running SSH agent: ssh-agent, the Bitwarden desktop app's SSH agent, Pageant, or the Windows OpenSSH pipe. Stores nothing.",
 };
 
 export function HostDialog({
@@ -327,7 +347,12 @@ export function HostDialog({
   const caps = PROTOCOL_CAPS[d.protocol];
   // Keyed on `rfbSecurity` rather than on the protocol's name: the security
   // type is what decides whether an RFB logon has an account in it.
-  const showVncUser = caps.rfbSecurity && vncTakesUsername(d.securityPref, d.osHint);
+  // A host linked to a password manager item takes its user name and its
+  // password from that item, so the boxes for typing them are not shown.
+  const canLink = vaultLinkApplies(d.protocol, d.ssh?.auth);
+  const linked = canLink && d.credentialSource !== null;
+  const showVncUser =
+    caps.rfbSecurity && vncTakesUsername(d.securityPref, d.osHint) && !linked;
   const rdp = d.rdp ?? blankRdpSettings();
   const setRdp = (patch: Partial<RdpSettings>): void => set({ rdp: { ...rdp, ...patch } });
   const ssh = d.ssh ?? blankSshSettings();
@@ -540,7 +565,7 @@ export function HostDialog({
             />
           </Field>
         ) : null}
-        {caps.username ? (
+        {caps.username && !linked ? (
           caps.domain ? (
             <div className="grid grid-cols-2 gap-3">
               <Field
@@ -656,7 +681,13 @@ export function HostDialog({
           one slot as whichever the auth kind says it is, so the label is what
           has to change, not the storage.
         */}
-        {isSsh && ssh.auth === "agent" ? null : (
+        {canLink ? (
+          <PasswordSourceField
+            value={d.credentialSource}
+            onChange={(credentialSource) => set({ credentialSource })}
+          />
+        ) : null}
+        {(isSsh && ssh.auth === "agent") || linked ? null : (
           <Field
             label={
               isSsh && ssh.auth === "key-file"

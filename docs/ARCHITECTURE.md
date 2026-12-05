@@ -68,8 +68,12 @@ via VideoToolbox, D3D11, or VAAPI.
 - **SSH tunnelling** for the RFB connection, per host profile. The session runs
   over a `direct-tcpip` channel of an SSH login, which reaches servers bound to
   the remote machine's own loopback and encrypts the session even when the VNC
-  server itself offers nothing. Authentication is a saved passphrase, your
-  ssh-agent, or a key file. Host keys are trust-on-first-use, pinned in the same
+  server itself offers nothing. Authentication is a saved passphrase, an
+  SSH agent, or a key file. An agent is whatever `SSH_AUTH_SOCK` names, then
+  the Bitwarden desktop app's own agent, which is found without setting
+  anything (`~/.bitwarden-ssh-agent.sock` and its App Store, Flatpak and Snap
+  locations); on Windows it is the OpenSSH pipe, which Bitwarden serves too,
+  then Pageant. Host keys are trust-on-first-use, pinned in the same
   store the file-transfer sidecar uses, so trusting a machine once covers both.
   No local forwarded port is opened: the channel is the session's byte stream,
   so nothing else on your machine can reach it.
@@ -87,6 +91,15 @@ them.
   bound as additional authenticated data so they cannot be downgraded.
 - Secrets never touch the profile database. A test asserts that saving a host
   writes nothing sensitive into the SQLite file or its write-ahead log.
+- **Password managers**, as an alternative per host. A profile can point at an
+  item in Bitwarden (`hosts.credential_source`: a provider id, an item id and
+  the item's name, no secret) and the login is fetched from the vault when a
+  session connects. Bitwarden is driven through its `bw` command line client;
+  the master password and the session key travel in the child's environment,
+  never on a command line. Providers implement one trait,
+  `vnc_store::SecretProvider`, and are listed in `ProviderRegistry`; 1Password
+  is registered as a placeholder that reports itself as not implemented. As
+  with the keychain, no password from a provider ever reaches the webview.
 
 ### Discovery
 

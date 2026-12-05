@@ -4,6 +4,9 @@
 //!   TOFU certificate pins, and a file-based thumbnail cache.
 //! - [`CredentialStore`]: secrets in the OS keychain, with an encrypted-file
 //!   fallback (Argon2id + XChaCha20-Poly1305) when no keychain is available.
+//! - [`ProviderRegistry`]: password managers (Bitwarden, and a 1Password
+//!   placeholder) a host can take its sign in from instead. A profile stores
+//!   only which vault item it is, as a [`CredentialSource`].
 //! - [`RdpSettings`]: the typed form of the `hosts.rdp_settings` blob, which
 //!   the store itself never parses (PRDRDP/08 §2.4).
 //! - [`SshSettings`]: the typed form of the `hosts.ssh_settings` blob, on the
@@ -26,6 +29,7 @@
 mod creds;
 mod error;
 pub(crate) mod models;
+mod providers;
 mod rdp;
 mod rdpfile;
 mod ssh;
@@ -33,10 +37,15 @@ mod store;
 mod thumbs;
 
 pub use creds::{
-    CredentialBackend, CredentialStore, LockedSaveListener, KEYRING_SERVICE, MAX_CREDENTIAL_BLOB,
+    overlay as overlay_credentials, CredentialBackend, CredentialStore, LockedSaveListener,
+    KEYRING_SERVICE, MAX_CREDENTIAL_BLOB,
 };
 pub use error::{Error, Result};
 pub use models::{CertPin, Group, HistoryEntry, HostProfile, StoredCredentials, Tag};
+pub use providers::{
+    link_applies, Bitwarden, BwOutput, BwRunner, CredentialSource, OnePassword, ProviderRegistry,
+    ProviderState, ProviderStatus, SecretProvider, VaultItem, VaultLogin,
+};
 pub use rdp::RdpSettings;
 pub use rdpfile::{parse_rdp_file, RdpImport, MAX_RDP_FILE_BYTES, MAX_RDP_SETTINGS_BYTES};
 pub use ssh::SshSettings;

@@ -136,6 +136,12 @@ export interface HostProfile {
   rdpSettings: string | null;
   /** SSH-only options as a JSON blob; `null` for a non-SSH host. See `ssh.ts`. */
   sshSettings: string | null;
+  /**
+   * Which password manager item this host signs in with, as a JSON blob, or
+   * `null` for a host that uses what DeskVNC saved itself. An id and a name,
+   * never a secret. See `secretProviders.ts`.
+   */
+  credentialSource: string | null;
 
   // ---- UI-local only: NOT columns in the hosts table, NOT sent by Rust ----
   /** Client-side flag; the backend has no `favorite` column yet. */
@@ -186,6 +192,7 @@ export function blankHostProfile(protocol: ProtocolKind = "vnc"): HostProfile {
     // column only fills once the user changes something.
     rdpSettings: null,
     sshSettings: null,
+    credentialSource: null,
   };
 }
 

@@ -117,6 +117,10 @@ pub fn run() {
             let files_state = commands::files::FilesState::new(data_dir);
             let host_keys = files_state.host_key_verifier();
             app.manage(AppState::new(store, credentials, host_keys));
+            // Password managers a host can take its sign in from. Built
+            // here, started lazily: nothing runs until somebody opens the
+            // list or connects a host that is linked to one.
+            app.manage(commands::providers::Providers::new());
             // Boundary's lasting helper identity, and saving computers that
             // pair this helper, so they appear in the Library to reopen.
             commands::boundary::install(app.handle(), &boundary_dir);
@@ -264,6 +268,11 @@ pub fn run() {
             commands::credentials::credential_backend,
             commands::credentials::unlock_credentials,
             commands::credentials::credential_status,
+            // password managers
+            commands::providers::secret_providers,
+            commands::providers::unlock_secret_provider,
+            commands::providers::lock_secret_provider,
+            commands::providers::search_secret_provider,
             // discovery
             commands::discovery::start_discovery,
             commands::discovery::stop_discovery,

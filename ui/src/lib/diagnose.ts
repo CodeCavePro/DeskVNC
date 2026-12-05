@@ -40,7 +40,21 @@ export function isAuthFailure(reason: string): boolean {
     r.includes("legacy-tls-required") ||
     r.includes("legacy-tls-unavailable") ||
     r.includes("nla-refused") ||
-    r.includes("would not accept network level authentication")
+    r.includes("would not accept network level authentication") ||
+    // No agent, a locked one, or one with no keys. The sentence names
+    // `SSH_AUTH_SOCK` and the "OpenSSH Authentication Agent" service, which
+    // both contain "auth", and no password typed into a prompt fixes it.
+    r.includes(NO_SSH_AGENT) ||
+    // The agent was there and would not sign: its approval was denied, it
+    // is locked, or it did not answer in time. Typing a password does not
+    // change the agent's mind either.
+    r.includes(AGENT_DECLINED) ||
+    // The host signs in with a password manager item and the item could
+    // not be fetched: the vault is locked, the item is gone, `bw` is not
+    // installed. Every one of those sentences says "password", and asking
+    // to be prompted is exactly wrong: a connect that prompts skips the
+    // vault, so Reconnect would never use the link again.
+    r.includes(PROVIDER_LINK)
   ) {
     return false;
   }
@@ -48,9 +62,79 @@ export function isAuthFailure(reason: string): boolean {
   return r.includes("auth") || r.includes("password") || r.includes("credential");
 }
 
+/** The start of `ssh_transport::Error::Agent`, lowercased. */
+const NO_SSH_AGENT = "no ssh agent is available";
+/** The start of `ssh_transport::Error::AgentDeclined`, lowercased. */
+const AGENT_DECLINED = "the ssh agent did not sign";
+/** `commands::providers::LINK_ERROR`, the start of a failed vault lookup. */
+const PROVIDER_LINK = "password-manager-link";
+
+/**
+ * Is this a failure the person fixes outside the app and then tries again?
+ *
+ * A missing or locked SSH agent, and a password manager item that could not
+ * be read. `isAuthFailure` is false for both on purpose, so that Reconnect
+ * does not ask for a password. For the agent that used to be the only thing
+ * putting a Reconnect button on the panel at all: the core reports an agent
+ * failure with `can_retry: false`, which means "do not reconnect
+ * automatically", and the panel then told the person to unlock their agent
+ * "then reconnect" above nothing but Close. This says the button belongs
+ * there, as the plain reconnect: the saved credentials and the vault link are
+ * kept, and the agent or the item is simply asked again.
+ */
+export function retriesWithoutPrompt(reason: string): boolean {
+  const r = reason.toLowerCase();
+  return r.includes(NO_SSH_AGENT) || r.includes(AGENT_DECLINED) || r.includes(PROVIDER_LINK);
+}
+
 export function diagnose(reason: unknown): string {
   const text = typeof reason === "string" ? reason : "";
   const r = text.toLowerCase();
+  // Above everything, "cancel" included: what follows the colon is written
+  // by the SSH layer for a person and names each agent it tried, and it
+  // routinely contains words the arms below would read as something else
+  // ("refused" for a dead socket, "password manager" for a locked vault).
+  // The same reasoning, for a host linked to a password manager item. What
+  // follows the symbol is the provider's own sentence and is shown as it is.
+  const linkAt = r.indexOf(PROVIDER_LINK);
+  if (linkAt >= 0) {
+    const detail = text.slice(linkAt + PROVIDER_LINK.length).replace(/^[:\s]+/, "").trim();
+    const sentence = detail ? detail[0].toUpperCase() + detail.slice(1) : "";
+    if (/is locked; unlock it/i.test(detail)) {
+      return `${sentence}, then reconnect.`;
+    }
+    return (
+      "This computer signs in with a login kept in a password manager, and " +
+      "it could not be read" +
+      (sentence ? `: ${sentence}` : "") +
+      (/[.!?]$/.test(sentence) ? "" : ".")
+    );
+  }
+
+  // Before the "no agent" arm, and not folded into it: telling somebody who
+  // has just clicked "Deny" in Bitwarden to "start your agent" sends them
+  // looking for a problem they do not have.
+  const declinedAt = r.indexOf(AGENT_DECLINED);
+  if (declinedAt >= 0) {
+    const detail = text.slice(declinedAt + AGENT_DECLINED.length).replace(/^[:\s]+/, "").trim();
+    return (
+      "Your SSH agent has a key this computer accepts, and did not sign with " +
+      "it. If it asked you to approve the key or to unlock it, do that, then " +
+      "reconnect." +
+      (detail ? ` (${detail})` : "")
+    );
+  }
+
+  const agentAt = r.indexOf(NO_SSH_AGENT);
+  if (agentAt >= 0) {
+    const detail = text.slice(agentAt + NO_SSH_AGENT.length).replace(/^[:\s]+/, "").trim();
+    return (
+      "This computer signs in with an SSH agent, and none could be used. " +
+      "Start your agent, or switch on the SSH agent in the Bitwarden desktop " +
+      "app and unlock it, then reconnect." +
+      (detail ? ` (${detail})` : "")
+    );
+  }
   // Ordered: "cancelled" must win over the generic auth match below, or
   // dismissing the password prompt would be reported as a failed login.
   if (r.includes("cancel")) return "Authentication was cancelled. Reconnect to try again.";

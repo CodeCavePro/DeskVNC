@@ -87,7 +87,7 @@ const url = buf.byteLength ? URL.createObjectURL(new Blob([buf], { type: "image/
 `passthrough`, `viewOnly`, `sshTunnel`, `wolMac`, `wolBroadcast`, `networkId`,
 `certPin`, `hasPassword`, `thumbnailAt`, `lastConnected`, `connectCount`,
 `tags` (tag ids joined from `host_tags`), `createdAt`, `updatedAt`,
-`protocol`, `rdpSettings`, `sshSettings`.
+`protocol`, `rdpSettings`, `sshSettings`, `credentialSource`.
 
 `protocol` is `"vnc"` (the default), `"rdp"` or `"ssh"`. It is text rather than an
 enum so a protocol a future build adds is a row and not a schema change, and
@@ -275,6 +275,46 @@ snake_case `serde(alias = …)`es on every field so blobs written before the
 camelCase switch still deserialize.
 
 ---
+
+### `credentialSource`, a host that signs in from a password manager
+
+`HostProfile.credentialSource` is a nullable JSON string,
+`{"provider":"bitwarden","itemId":"<uuid>","itemName":"Front desk"}`, or
+`null` for a host that uses what DeskVNC saved itself. It names a vault item
+and holds no secret. Like `rdpSettings` it is opaque to the store and
+`#[serde(default)]`, and the same warning applies with more at stake:
+`save_host` writes a WHOLE profile, so a payload that omits the field, or
+sends `null`, **unlinks the host**. Build saves from the profile you were
+given.
+
+`connect_session` fetches the item's user name and password in Rust and lays
+them over the keychain entry with that protocol's own sign-in fields removed,
+so only an SSH key passphrase and an RD Gateway password are still read from
+the keychain. The item's user name goes to the driver whole: for RDP a
+`DOMAIN\user` name is not split here, so its own domain wins over the
+profile's configured one. A connect that asks to be prompted
+(`ignoreStoredCredentials: true`) skips the vault and still leaves those
+sign-in fields of the keychain entry out, so the prompt opens without a user
+name rather than with the account saved before the host was linked. When the
+item cannot be fetched the connect fails, and the error begins
+`password-manager-link: `
+followed by the provider's sentence. That prefix is a contract:
+`diagnose.ts` keys on it so that a locked vault is not read as a rejected
+password.
+
+## Password managers, `commands/providers.rs`
+
+| Command | JS call | Returns |
+|---|---|---|
+| `secret_providers` | `invoke("secret_providers")` | `ProviderInfo[]`: `{ id, name, state, account, detail }`. `state` is `"ready" \| "locked" \| "signed-out" \| "not-installed" \| "not-implemented" \| "error"`; `account` and `detail` are `string \| null`. |
+| `unlock_secret_provider` | `invoke("unlock_secret_provider", { provider, masterPassword })` | `void`. Rejects with the provider's sentence on a wrong master password. Also granted to session windows. |
+| `lock_secret_provider` | `invoke("lock_secret_provider", { provider })` | `void` |
+| `search_secret_provider` | `invoke("search_secret_provider", { provider, query })` | `VaultItem[]`: `{ id, name, username }`, `username` is `string \| null`. Never a password. |
+
+`provider` is a provider id: `"bitwarden"`, or `"1password"`, which is listed
+and answers `not-implemented`. As with the keychain, **no password from a
+provider is ever returned to the webview**: there is no command that fetches a
+login, only `connect_session` does, in Rust.
 
 ## Discovery, `commands/discovery.rs`
 
@@ -651,6 +691,21 @@ Emitted to every window when a save reached the encrypted credential file
 while it was locked. The shell keeps the credential in memory and writes it
 when `unlock_credentials` succeeds; the main window asks for the master
 password. Payload: `{ "hostId": "…" }`.
+
+### `secret-provider-locked`, a connect that needed a locked vault
+
+Emitted to the window that called `connect_session` (the main window for a
+tabbed session, the `session-*` window otherwise) when the host is linked to
+a password manager item and that provider is locked. The connect has already
+failed with a `password-manager-link: ` error; the window asks for the master
+password and the person connects again. Payload:
+`{ "provider": "bitwarden", "name": "Bitwarden" }`.
+
+### `secret-providers-changed`, a provider was unlocked or locked
+
+Emitted to every window after `unlock_secret_provider` or
+`lock_secret_provider` succeeds, so each window re-reads `secret_providers`
+rather than showing the state it last saw. Payload: `{ "provider": "bitwarden" }`.
 
 ### `session://event`, per-session control (JSON)
 
@@ -1431,6 +1486,8 @@ survived a drop; creating one reports `false`.
 of problem and supply its own sentence. Matching on `reason` instead makes every
 copy edit a silent behaviour change. Known values: `ssh-timeout`,
 `ssh-auth-failed`, `ssh-key-unreadable`, `ssh-agent-unavailable`,
+`ssh-agent-declined` (an agent held the key and did not sign: its approval
+request was denied, it is locked, or it did not answer in time),
 `ssh-host-key-unknown`, `ssh-host-key-changed`, `ssh-host-key-rejected`,
 `ssh-connect-failed`, `ssh-pty-refused`, `ssh-shell-refused`,
 `ssh-shell-exited`, `ssh-detached`, `ssh-unresponsive`, `ssh-bad-config`.

@@ -68,4 +68,7 @@ pub enum Error {
 
     #[error("this version of the app knows no password manager called {0:?}")]
     UnknownProvider(String),
+
+    #[error("{0} is not supported yet")]
+    ProviderNotImplemented(String),
 }

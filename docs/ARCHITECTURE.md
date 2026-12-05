@@ -96,7 +96,8 @@ them.
   `bw` command line client; the master password and the session key travel
   in the child's environment, never on a command line. Providers implement
   one trait, `vnc_store::SecretProvider`, and are listed in
-  `ProviderRegistry`. As with the keychain, no password from a provider ever
+  `ProviderRegistry`; this fork also registers a 1Password placeholder that
+  reports itself as not implemented. As with the keychain, no password from a provider ever
   reaches the webview.
 
 ### Discovery

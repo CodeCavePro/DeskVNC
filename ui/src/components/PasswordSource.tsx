@@ -24,6 +24,7 @@ import {
   canUnlock,
   describeProvider,
   isProviderLockedError,
+  isUsable,
   itemLabel,
   lockSecretProvider,
   searchSecretProvider,
@@ -150,8 +151,10 @@ export function PasswordSourceField({
         <Select value={providerId} onChange={(e) => choose(e.target.value)}>
           <option value="">Saved in DeskVNC</option>
           {providers.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name}
+            // A placeholder is listed and cannot be chosen, unless a host is
+            // already linked to it: then it stays selected so the link shows.
+            <option key={p.id} value={p.id} disabled={!isUsable(p) && p.id !== providerId}>
+              {isUsable(p) ? p.name : `${p.name} (not available yet)`}
             </option>
           ))}
           {/* A link to a provider this build does not list stays visible. */}

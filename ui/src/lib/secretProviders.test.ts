@@ -3,6 +3,7 @@ import {
   canUnlock,
   describeProvider,
   isProviderLockedError,
+  isUsable,
   itemLabel,
   parseCredentialSource,
   serializeCredentialSource,
@@ -59,9 +60,15 @@ describe("the credentialSource column", () => {
 describe("what a provider's state means to the person", () => {
   it("offers Unlock only for a locked provider", () => {
     expect(canUnlock(provider({ state: "locked" }))).toBe(true);
-    for (const state of ["ready", "signed-out", "not-installed", "error"] as const) {
+    for (const state of ["ready", "signed-out", "not-installed", "not-implemented", "error"] as const) {
       expect(canUnlock(provider({ state }))).toBe(false);
     }
+  });
+
+  it("treats only a placeholder as unusable", () => {
+    expect(isUsable(provider({ state: "locked" }))).toBe(true);
+    expect(isUsable(provider({ state: "not-installed" }))).toBe(true);
+    expect(isUsable(provider({ id: "1password", name: "1Password", state: "not-implemented" }))).toBe(false);
   });
 
   it("names the account when there is one", () => {
@@ -76,6 +83,7 @@ describe("what a provider's state means to the person", () => {
       "Run `bw login` once.",
     );
     expect(describeProvider(provider({ state: "error", detail: "boom" }))).toBe("It could not be read: boom");
+    expect(describeProvider(provider({ state: "not-implemented" }))).toBe("Not available in this version.");
   });
 });
 

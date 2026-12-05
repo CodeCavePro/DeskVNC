@@ -401,13 +401,13 @@ DeskVNC's own store only. An agent cannot unlock a password manager.
 
 | Command | JS call | Returns |
 |---|---|---|
-| `secret_providers` | `invoke("secret_providers")` | `ProviderInfo[]`: `{ id, name, state, account, detail }`. `state` is `"ready" \| "locked" \| "signed-out" \| "not-installed" \| "error"`; `account` and `detail` are `string \| null`. |
+| `secret_providers` | `invoke("secret_providers")` | `ProviderInfo[]`: `{ id, name, state, account, detail }`. `state` is `"ready" \| "locked" \| "signed-out" \| "not-installed" \| "not-implemented" \| "error"`; `account` and `detail` are `string \| null`. |
 | `unlock_secret_provider` | `invoke("unlock_secret_provider", { provider, masterPassword })` | `void`. Rejects with the provider's sentence on a wrong master password. Also granted to session windows. |
 | `lock_secret_provider` | `invoke("lock_secret_provider", { provider })` | `void` |
 | `search_secret_provider` | `invoke("search_secret_provider", { provider, query })` | `VaultItem[]`: `{ id, name, username }`, `username` is `string \| null`. Never a password. |
 
-`provider` is a provider id: `"bitwarden"` is the only one this version
-ships. As with the keychain, **no password from a
+`provider` is a provider id: `"bitwarden"`, or `"1password"`, a placeholder
+that answers `not-implemented` (this fork only). As with the keychain, **no password from a
 provider is ever returned to the webview**: there is no command that fetches a
 login, only the connect paths do, in Rust.
 

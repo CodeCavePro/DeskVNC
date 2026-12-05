@@ -19,6 +19,7 @@ export type ProviderState =
   | "locked"
   | "signed-out"
   | "not-installed"
+  | "not-implemented"
   | "error";
 
 /** Mirrors `commands::providers::ProviderInfo`. */
@@ -109,6 +110,11 @@ export function sourceFromItem(provider: string, item: VaultItem): CredentialSou
   return { provider, itemId: item.id, itemName: item.name || null };
 }
 
+/** A provider this build can actually use, whatever state it is in now. */
+export function isUsable(p: ProviderInfo): boolean {
+  return p.state !== "not-implemented";
+}
+
 /** Whether an Unlock button makes sense for this provider right now. */
 export function canUnlock(p: ProviderInfo): boolean {
   return p.state === "locked";
@@ -124,6 +130,8 @@ export function describeProvider(p: ProviderInfo): string {
       return `Signed in${who} and locked. Unlock it to use the passwords it holds.`;
     case "signed-out":
       return p.detail ?? "Nobody is signed in to it on this computer.";
+    case "not-implemented":
+      return p.detail ?? "Not available in this version.";
     case "not-installed":
       return p.detail ?? "Its command line client is not installed on this computer.";
     case "error":

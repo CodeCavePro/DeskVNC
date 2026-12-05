@@ -11,6 +11,9 @@
 //! implementation this build ships:
 //!
 //! - [`Bitwarden`], through the official `bw` command line client.
+//! - [`OnePassword`], a placeholder that reports itself as not implemented,
+//!   so the list in Preferences and the picker in the host editor show a
+//!   second provider. It is in this fork only.
 //!
 //! The list in Preferences, the picker in the host editor and the stored
 //! `provider` id are written against more than one provider, so adding one
@@ -22,6 +25,7 @@
 //! `tokio::task::spawn_blocking`, like every other call into this crate.
 
 mod bitwarden;
+mod onepassword;
 
 use std::sync::Arc;
 
@@ -31,6 +35,7 @@ use zeroize::Zeroize;
 use crate::{Error, HostProfile, Result, Store, StoredCredentials};
 
 pub use bitwarden::{Bitwarden, BwOutput, BwRunner};
+pub use onepassword::OnePassword;
 
 /// What a provider can do right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -44,6 +49,8 @@ pub enum ProviderState {
     SignedOut,
     /// The program this provider talks to is not on this computer.
     NotInstalled,
+    /// This build names the provider and cannot use it yet.
+    NotImplemented,
     /// The provider answered with something this build could not read.
     Error,
 }
@@ -290,7 +297,10 @@ pub struct ProviderRegistry {
 impl ProviderRegistry {
     /// The providers DeskVNC ships.
     pub fn with_defaults() -> Self {
-        Self::new(vec![Arc::new(Bitwarden::new())])
+        Self::new(vec![
+            Arc::new(Bitwarden::new()),
+            Arc::new(OnePassword::new()),
+        ])
     }
 
     pub fn new(providers: Vec<Arc<dyn SecretProvider>>) -> Self {
@@ -600,7 +610,7 @@ mod tests {
     fn the_default_registry_lists_bitwarden_and_refuses_an_unknown_provider() {
         let registry = ProviderRegistry::with_defaults();
         let ids: Vec<&str> = registry.all().iter().map(|p| p.id()).collect();
-        assert_eq!(ids, ["bitwarden"]);
+        assert_eq!(ids, ["bitwarden", "1password"]);
         assert!(matches!(
             registry.get("keepass"),
             Err(Error::UnknownProvider(id)) if id == "keepass"
@@ -617,5 +627,34 @@ mod tests {
             registry.resolve(&source),
             Err(Error::UnknownProvider(_))
         ));
+    }
+
+    #[test]
+    fn the_one_password_placeholder_says_so_and_never_signs_in() {
+        let registry = ProviderRegistry::with_defaults();
+        let placeholder = registry.get("1password").unwrap();
+        assert_eq!(placeholder.name(), "1Password");
+        assert_eq!(placeholder.status().state, ProviderState::NotImplemented);
+        assert!(matches!(
+            placeholder.unlock("anything"),
+            Err(Error::ProviderNotImplemented(name)) if name == "1Password"
+        ));
+        assert!(matches!(
+            placeholder.search("front desk"),
+            Err(Error::ProviderNotImplemented(_))
+        ));
+        // A profile linked to it (by hand, or from a build that could use
+        // it) fails at connect with a sentence, not with a login.
+        let source = CredentialSource {
+            provider: "1password".into(),
+            item_id: "x".into(),
+            item_name: None,
+        };
+        assert!(matches!(
+            registry.resolve(&source),
+            Err(Error::ProviderNotImplemented(_))
+        ));
+        // Locking every provider reaches the placeholder and does nothing.
+        registry.lock_all();
     }
 }

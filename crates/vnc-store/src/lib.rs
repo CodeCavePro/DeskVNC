@@ -4,8 +4,8 @@
 //!   TOFU certificate pins, and a file-based thumbnail cache.
 //! - [`CredentialStore`]: secrets in the OS keychain, with an encrypted-file
 //!   fallback (Argon2id + XChaCha20-Poly1305) when no keychain is available.
-//! - [`ProviderRegistry`]: password managers (Bitwarden today) a host can
-//!   take its sign in from instead. A profile stores only which vault item
+//! - [`ProviderRegistry`]: password managers (Bitwarden, and a 1Password
+//!   placeholder) a host can take its sign in from instead. A profile stores only which vault item
 //!   it is, as a [`CredentialSource`], and [`vault_link_in_effect`] decides
 //!   whether a connect uses it.
 //! - [`RdpSettings`]: the typed form of the `hosts.rdp_settings` blob, which
@@ -49,8 +49,8 @@ pub use creds::{
 pub use error::{Error, Result};
 pub use models::{CertPin, Group, HistoryEntry, HostProfile, StoredCredentials, Tag};
 pub use providers::{
-    vault_link_in_effect, Bitwarden, BwOutput, BwRunner, CredentialSource, ProviderRegistry,
-    ProviderState, ProviderStatus, SecretProvider, VaultItem, VaultLogin,
+    vault_link_in_effect, Bitwarden, BwOutput, BwRunner, CredentialSource, OnePassword,
+    ProviderRegistry, ProviderState, ProviderStatus, SecretProvider, VaultItem, VaultLogin,
 };
 pub use rdp::RdpSettings;
 pub use rdpfile::{parse_rdp_file, RdpImport, MAX_RDP_FILE_BYTES, MAX_RDP_SETTINGS_BYTES};

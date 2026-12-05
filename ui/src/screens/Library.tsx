@@ -20,7 +20,9 @@ import { serializeRdpSettings } from "../lib/rdp";
 import { discoveredEndpoint } from "../lib/address";
 import { serializeSshSettings } from "../lib/ssh";
 import { loadSshDefaults } from "../lib/sshDefaults";
-import { vncCredentialPayload, vncTakesUsername } from "../lib/hostDraft";
+import { hostSignsInFromVault, vncCredentialPayload, vncTakesUsername } from "../lib/hostDraft";
+import { serializeCredentialSource } from "../lib/secretProviders";
+import { linkedCredential } from "../lib/savedCredentials";
 import {
   hostMac,
   hostProtocol,
@@ -30,6 +32,7 @@ import {
 } from "../lib/types";
 import {
   allowsMultipleSessions,
+  hasSavedPassword,
   importRdpFile,
   inTauri,
   pickRdpFile,
@@ -141,7 +144,7 @@ export function Library({
   autoAddDiscoveredId?: string | null;
   onAutoAddHandled?: () => void;
 }): ReactNode {
-  const { hosts, groups, tags, loading, saveHost, deleteHost, saveGroup, saveTag, setHostTags, setHostsGroup, addTagToHosts, removeTagFromHosts, savePassword, saveSshPassphrase, saveRdpCredentials, wakeHost, refresh, refreshThumbnail } = useHosts();
+  const { hosts, groups, tags, savedCredentials, loading, saveHost, deleteHost, saveGroup, saveTag, setHostTags, setHostsGroup, addTagToHosts, removeTagFromHosts, savePassword, saveSshPassphrase, saveRdpCredentials, wakeHost, refresh, refreshThumbnail } = useHosts();
   const { discovered, scan, startScan, stopScan, listNetworks } = useDiscovery();
   const { settings, update } = useSettings();
   const { livePreviews, setLivePreviews } = useSessions();
@@ -931,6 +934,21 @@ export function Library({
 
   const saveDraft = useCallback(
     async (draft: HostDraft): Promise<void> => {
+      // The password manager link as the editor settled it: the editor
+      // knows every saved credential it showed, one made from inside it
+      // included, so the order the connect uses (`vaultSourceToSave`) is
+      // decided there once and not again here from a list that may lag.
+      const source = draft.credentialSource;
+      // The key icon means "you will not be asked for a password", which a
+      // linked host satisfies. Unlinking asks the store again, because the
+      // flag was true on the link's account and may not be on its own.
+      const before = draft.id ? hostsRef.current.find((h) => h.id === draft.id) : undefined;
+      let hasPassword = draft.hasPassword;
+      if (source) {
+        hasPassword = true;
+      } else if (draft.id && before?.credentialSource && draft.protocol !== "boundary") {
+        hasPassword = (await hasSavedPassword(draft.id, draft.protocol)) ?? false;
+      }
       const saved = await saveHost({
         id: draft.id,
         friendlyName: draft.friendlyName,
@@ -947,7 +965,7 @@ export function Library({
         sshTunnel: serializeSshTunnel(draft.sshTunnel),
         wolMac: draft.wolMac,
         tags: draft.tagIds,
-        hasPassword: draft.hasPassword,
+        hasPassword,
         protocol: draft.protocol,
         // An untouched settings object stores null, so the column only fills
         // once the user actually changes something and the Rust side keeps
@@ -955,8 +973,17 @@ export function Library({
         rdpSettings: draft.protocol === "rdp" ? serializeRdpSettings(draft.rdp) : null,
         sshSettings: draft.protocol === "ssh" ? serializeSshSettings(draft.ssh) : null,
         credentialId: draft.credentialId,
+        credentialSource: serializeCredentialSource(source),
       });
       const id = saved?.id ?? draft.id;
+      // A linked host signs in with its vault item, and the editor hides the
+      // boxes for a user name and a password. Whatever was typed into them
+      // before the item was picked is not written: it would be stored where
+      // nobody can see it. The gateway password and the key passphrase have
+      // no place in a vault item and are still saved.
+      const typed: HostDraft = source
+        ? { ...draft, password: "", rdpUser: "", rdpDomain: "", sshUser: "", vncUser: "" }
+        : draft;
       let credentialError: unknown = null;
       if (id) {
         // The host is saved by now. A password that could not be stored is
@@ -970,9 +997,9 @@ export function Library({
           // An RDP password belongs with its user name and domain, which are
           // three fields of one credential rather than a password on its own.
           await saveRdpCredentials(id, {
-            user: draft.rdpUser,
-            domain: draft.rdpDomain,
-            password: draft.password,
+            user: typed.rdpUser,
+            domain: typed.rdpDomain,
+            password: typed.password,
             gatewayPassword: draft.rdgPassword,
           });
         } else if (draft.protocol === "ssh") {
@@ -990,8 +1017,8 @@ export function Library({
           // own rule: an empty box means "keep what is stored", not "erase
           // it", and a merge on the Rust side is what makes that true.
           const payload: Record<string, string> = {};
-          if (draft.sshUser.trim()) payload.sshUser = draft.sshUser.trim();
-          if (draft.password) payload.sshPassword = draft.password;
+          if (typed.sshUser.trim()) payload.sshUser = typed.sshUser.trim();
+          if (typed.password) payload.sshPassword = typed.password;
           if (Object.keys(payload).length > 0) {
             await saveCredentials(id, payload);
             // `saveRdpCredentials` flips `hasPassword` in local state itself
@@ -1008,8 +1035,8 @@ export function Library({
           // and where a post-connect save puts them too. The password only
           // case is still `savePassword`, unchanged.
           const payload = vncCredentialPayload(
-            draft.vncUser,
-            draft.password,
+            typed.vncUser,
+            typed.password,
             vncTakesUsername(draft.securityPref, draft.osHint),
           );
           if (payload?.vncPassword && !payload.vencryptUser && !payload.vencryptPass) {
@@ -1020,8 +1047,8 @@ export function Library({
             // than flipped here.
             if (payload.vencryptPass) await refresh();
           }
-        } else if (draft.password) {
-          await savePassword(id, draft.password);
+        } else if (typed.password) {
+          await savePassword(id, typed.password);
         }
         if (draft.sshPassphrase) await saveSshPassphrase(id, draft.sshPassphrase);
         } catch (err) {
@@ -1247,7 +1274,10 @@ export function Library({
             ...host,
             id: undefined,
             friendlyName: t("{name} copy", { name: host.friendlyName }),
-            hasPassword: false,
+            // The keychain secret is not copied, so a copy has none of its
+            // own. The link to a password manager item is copied (it is part
+            // of the profile), and a host that signs in with it will not ask.
+            hasPassword: hostSignsInFromVault(host, linkedCredential(host, savedCredentials)),
           }),
       },
       {
@@ -1293,7 +1323,7 @@ export function Library({
         },
       },
     ],
-    [allowMultiple, tabbed, connectHost, editHost, saveHost, deleteHost, wakeHost, refreshThumbnail, push, t],
+    [allowMultiple, tabbed, connectHost, editHost, saveHost, savedCredentials, deleteHost, wakeHost, refreshThumbnail, push, t],
   );
 
   // ------------------------------------------------------------ render

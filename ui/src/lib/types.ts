@@ -151,6 +151,14 @@ export interface HostProfile {
    * than saved credentials does not send it.
    */
   credentialId?: string | null;
+  /**
+   * Which password manager item this host signs in with, as a JSON blob, or
+   * null for a host that uses what DeskVNC saved. An id and a name, never a
+   * secret. See `secretProviders.ts`. When it applies it wins over
+   * `credentialId`, except for an SSH key credential (see `hostDraft.ts`).
+   * Optional because a shell older than password managers does not send it.
+   */
+  credentialSource?: string | null;
 
   // ---- UI-local only: NOT columns in the hosts table, NOT sent by Rust ----
   /** Client-side flag; the backend has no `favorite` column yet. */
@@ -203,6 +211,7 @@ export function blankHostProfile(protocol: ProtocolKind = "vnc"): HostProfile {
     rdpSettings: null,
     sshSettings: null,
     credentialId: null,
+    credentialSource: null,
   };
 }
 

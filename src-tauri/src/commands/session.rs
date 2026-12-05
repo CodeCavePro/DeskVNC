@@ -417,6 +417,12 @@ fn write_credentials(
 /// Whether a proven save typed at a prompt has to unlink the host from the
 /// saved credential it named. Any link at all: the save is what the person
 /// typed for this host, and the link would hide it.
+///
+/// A link to a password manager item is not touched. The typed login is
+/// saved as the host's own, but the vault item is still what the person
+/// chose for this host, so it is used again on the next connect for as long
+/// as the link stays. Clearing it is the host editor's job, where the person
+/// can see it go.
 fn unlink_after_typed_save(profile: &vnc_store::HostProfile) -> bool {
     profile
         .credential_id
@@ -1459,17 +1465,58 @@ pub async fn connect_session(
         if !with_password {
             tracing::info!(profile = %pid, "ignoring the stored password for this attempt");
         }
+        // A host linked to a password manager item signs in with that item,
+        // ahead of a saved credential and the host's own login, unless its
+        // saved credential is an SSH key (`vnc_store::vault_link_in_effect`).
+        // It is fetched now, in Rust, and laid over what DeskVNC holds for
+        // this host, so an SSH key passphrase or an RD Gateway password saved
+        // here still applies.
+        //
+        // The vault is not read when the caller asked to be prompted: that
+        // request means "not the saved password", and the vault's is the
+        // saved password of a linked host. The host is still linked, though.
+        // What DeskVNC holds for it is some other account (the one from
+        // before the link, or a saved credential), and that must not come
+        // back as the user name and domain the prompt opens with. So an empty
+        // sign in is laid over it, which drops those the same way a fetched
+        // item does.
+        let linked = match &profile {
+            Some(profile) => {
+                if with_password {
+                    super::providers::linked_credentials(&app, window.label(), profile, kind)
+                        .await?
+                } else if super::providers::link_in_effect(&app, profile).await? {
+                    Some(vnc_store::StoredCredentials::default())
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
         let credentials = state.credentials.clone();
         let store = state.store.clone();
         let lookup = pid.clone();
         // The host's own entry, with the saved credential it names (if any)
         // written over it, so a change to a shared password reaches every
         // host that uses it (issue #98).
-        match super::blocking(move || {
+        let loaded = super::blocking(move || {
             vnc_store::resolve_host_credentials(&store, &credentials, &lookup)
         })
-        .await
-        {
+        .await;
+        let loaded = match (loaded, linked) {
+            (Ok(stored), Some(linked)) => {
+                // Only what the vault item has no slot for is kept; see
+                // `without_sign_in`.
+                let base = stored.map(|saved| super::providers::without_sign_in(saved, kind));
+                Ok(Some(vnc_store::overlay_credentials(base, &linked)))
+            }
+            (Err(e), Some(linked)) => {
+                tracing::warn!("could not load stored credentials beside the linked item: {e}");
+                Ok(Some(linked))
+            }
+            (loaded, None) => loaded,
+        };
+        match loaded {
             Ok(Some(stored)) => {
                 // The profile's configured domain wins over the stored one:
                 // the blob is where a domain typed at a prompt lands, the
@@ -3272,6 +3319,17 @@ mod credential_keeping_tests {
         assert!(!unlink_after_typed_save(&host));
         host.credential_id = Some("cred-1".into());
         assert!(unlink_after_typed_save(&host));
+    }
+
+    /// A typed save keeps a host's password manager link: only a saved
+    /// credential is unlinked, and the vault item signs in next time.
+    #[test]
+    fn a_typed_save_keeps_a_password_manager_link() {
+        let host = vnc_store::HostProfile {
+            credential_source: Some(r#"{"provider":"bitwarden","itemId":"x"}"#.into()),
+            ..Default::default()
+        };
+        assert!(!unlink_after_typed_save(&host));
     }
 
     fn stored() -> vnc_store::StoredCredentials {

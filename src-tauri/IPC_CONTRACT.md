@@ -87,7 +87,8 @@ const url = buf.byteLength ? URL.createObjectURL(new Blob([buf], { type: "image/
 `passthrough`, `viewOnly`, `sshTunnel`, `wolMac`, `wolBroadcast`, `networkId`,
 `certPin`, `hasPassword`, `thumbnailAt`, `lastConnected`, `connectCount`,
 `tags` (tag ids joined from `host_tags`), `createdAt`, `updatedAt`,
-`protocol`, `rdpSettings`, `sshSettings`, `macSession`, `credentialId`.
+`protocol`, `rdpSettings`, `sshSettings`, `macSession`, `credentialId`,
+`credentialSource`.
 
 `macSession` is for macOS Screen Sharing: what to do when someone else is
 logged in at the Mac. `"share"` asks to share that person's screen (they get a
@@ -102,6 +103,9 @@ for a host that keeps its own. It carries `#[serde(default)]` like the blobs,
 and an empty string is stored as `null`. An id that names nothing, or a
 credential that does not fit the host's protocol, resolves to the host's own
 entry, so such a host still lists, edits and connects (it asks).
+
+`credentialSource` names a password manager item the host signs in with, see
+[below](#credentialsource-a-host-that-signs-in-from-a-password-manager).
 
 `protocol` is `"vnc"` (the default), `"rdp"` or `"ssh"`. It is text rather than an
 enum so a protocol a future build adds is a row and not a schema change, and
@@ -323,7 +327,12 @@ to key file and its `keyPath`, in the terminal and in the Files sidecar.
 When a linked host's sign in fails and the person types something else at
 the prompt with "remember" ticked, the typed credential is saved on that host
 and the host is unlinked; the saved credential and its other hosts are left
-alone.
+alone. Only `credentialId` is cleared: a link to a password manager item
+(`credentialSource`) is kept. A host linked only to a password manager item
+works the same way: the typed login is saved as that host's own, and the
+link stays. Either way the vault item is used on the next connect for as long
+as the link stays, and the typed login is what the host signs in with once
+the link is removed in the editor.
 
 `delete_saved_credential` unlinks every host that used the credential in one
 transaction and removes its secret. With `keepOnHosts`, each of those hosts
@@ -334,6 +343,73 @@ their next connect.
 
 The agent plane's `hosts.list` counts a saved credential with a secret in
 `credentialStored` and sends nothing else about it.
+
+### `credentialSource`, a host that signs in from a password manager
+
+`HostProfile.credentialSource` is a nullable JSON string,
+`{"provider":"bitwarden","itemId":"<uuid>","itemName":"Front desk"}`, or
+`null` for a host that uses what DeskVNC saved itself. It names a vault item
+and holds no secret. Like `rdpSettings` it is opaque to the store and
+`#[serde(default)]` (migration v7 adds the column), and a blank string is
+stored as `null`. The same warning applies with more at stake: `save_host`
+writes a WHOLE profile, so a payload that omits the field, or sends `null`,
+**unlinks the host**. Build saves from the profile you were given.
+
+Which login a host signs in with is decided in one place,
+`vnc_store::vault_link_in_effect`, and every connect path asks it:
+
+1. The vault item, where the host signs in with a password: VNC, RDP, and SSH
+   with password auth.
+2. Otherwise the saved credential (`credentialId`), then the host's own entry,
+   as `resolve_host_credentials` describes above.
+
+The auth kind is the one the host ends up with once its saved credential is
+applied. So a `password` credential on an SSH host makes it a password sign
+in and the vault item wins over that credential, while an `ssh-key`
+credential makes it a key file sign in and wins over the vault item, because
+a vault password is not a key's passphrase. A link on a host where it does
+not apply (a Boundary computer, an SSH host on a key or an agent) is not
+followed, and a broken one there does not block the connect. The store does
+not refuse a host with both a link and a credential; the editor saves both,
+greys out the credential picker while the item wins, and drops a link that no
+longer applies when the host is saved.
+
+`connect_session` fetches the item's user name and password in Rust and lays
+them over the result of `resolve_host_credentials` with that protocol's own
+sign-in fields removed, so only an SSH key passphrase and an RD Gateway
+password are still read from DeskVNC's store. The item's user name goes to
+the driver whole: for RDP a `DOMAIN\user` name is not split here, so its own
+domain wins over the profile's configured one. A connect that asks to be
+prompted (`ignoreStoredCredentials: true`) skips the vault and still leaves
+those sign-in fields out, so the prompt opens without a user name rather than
+with the account saved before the host was linked. The Files panel of an SSH
+host on password auth (`files_connect` and the agent sidecar) takes the same
+user name and password. When the item cannot be fetched the connect fails,
+and the error begins `password-manager-link: ` followed by the provider's
+sentence. That prefix is a contract: `diagnose.ts` keys on it so that a
+locked vault is not read as a rejected password, and the Reconnect it offers
+does not ask for one.
+
+A linked host is saved with `hasPassword: true`, since it will not ask, so
+the key icon and the agent plane's `credentialStored` count it.
+
+Not covered yet: the toolbar terminal (`ssh_connect`), an SSH tunnel's own
+login (`tunnel::establish`), the WSL distro list, and the phone app read
+DeskVNC's own store only. An agent cannot unlock a password manager.
+
+## Password managers, `commands/providers.rs`
+
+| Command | JS call | Returns |
+|---|---|---|
+| `secret_providers` | `invoke("secret_providers")` | `ProviderInfo[]`: `{ id, name, state, account, detail }`. `state` is `"ready" \| "locked" \| "signed-out" \| "not-installed" \| "error"`; `account` and `detail` are `string \| null`. |
+| `unlock_secret_provider` | `invoke("unlock_secret_provider", { provider, masterPassword })` | `void`. Rejects with the provider's sentence on a wrong master password. Also granted to session windows. |
+| `lock_secret_provider` | `invoke("lock_secret_provider", { provider })` | `void` |
+| `search_secret_provider` | `invoke("search_secret_provider", { provider, query })` | `VaultItem[]`: `{ id, name, username }`, `username` is `string \| null`. Never a password. |
+
+`provider` is a provider id: `"bitwarden"` is the only one this version
+ships. As with the keychain, **no password from a
+provider is ever returned to the webview**: there is no command that fetches a
+login, only the connect paths do, in Rust.
 
 ---
 
@@ -754,6 +830,24 @@ Emitted to every window when a save reached the encrypted credential file
 while it was locked. The shell keeps the credential in memory and writes it
 when `unlock_credentials` succeeds; the main window asks for the master
 password. Payload: `{ "hostId": "…" }`.
+
+### `secret-provider-locked`, a connect that needed a locked vault
+
+Emitted when a host signs in with a password manager item and that provider
+is locked, to the window of the connect that needed the vault: the window that
+called `connect_session` (the main window for a tabbed session, the
+`session-*` window otherwise) or `files_connect`, or, when an agent opened a
+session's Files sidecar, that session's window, even though nobody there
+started a connect. The connect has already failed with a
+`password-manager-link: ` error; the window asks for the master password and
+the person connects again. Payload:
+`{ "provider": "bitwarden", "name": "Bitwarden" }`.
+
+### `secret-providers-changed`, a provider was unlocked or locked
+
+Emitted to every window after `unlock_secret_provider` or
+`lock_secret_provider` succeeds, so each window re-reads `secret_providers`
+rather than showing the state it last saw. Payload: `{ "provider": "bitwarden" }`.
 
 ### `session://event`, per-session control (JSON)
 

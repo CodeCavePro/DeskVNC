@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  effectiveSshAuth,
+  hostSignsInFromVault,
   portOnProtocolChange,
   portWasTouched,
+  vaultLinkApplies,
+  vaultLinkInEffect,
+  vaultSourceToSave,
   vncCredentialPayload,
   vncTakesUsername,
 } from "./hostDraft";
@@ -152,5 +157,77 @@ describe("the VNC user name through the host draft", () => {
   it("hides the field once the host is switched to a password only type", () => {
     const d = { ...draftFromHost(mac), securityPref: "vncauth" };
     expect(vncTakesUsername(d.securityPref, d.osHint)).toBe(false);
+  });
+});
+
+describe("which login a host signs in with: the vault item, the saved credential, its own", () => {
+  const SOURCE = { provider: "bitwarden", itemId: "item-1", itemName: "Lab admin" };
+  const PASSWORD = { kind: "password", keyPath: null };
+  const KEY = { kind: "ssh-key", keyPath: "C:\\keys\\lab" };
+
+  it("applies a vault item where the host signs in with a password", () => {
+    expect(vaultLinkApplies("vnc", undefined)).toBe(true);
+    expect(vaultLinkApplies("rdp", undefined)).toBe(true);
+    expect(vaultLinkApplies("ssh", "password")).toBe(true);
+  });
+
+  it("does not apply it where the secret is not an account password", () => {
+    expect(vaultLinkApplies("boundary", undefined)).toBe(false);
+    // The box under a key is the key's passphrase, and an agent has none.
+    expect(vaultLinkApplies("ssh", "key-file")).toBe(false);
+    expect(vaultLinkApplies("ssh", "agent")).toBe(false);
+    expect(vaultLinkApplies("ssh", undefined)).toBe(false);
+  });
+
+  it("reads the sign in a saved credential gives an SSH host", () => {
+    expect(effectiveSshAuth("agent", KEY)).toBe("key-file");
+    expect(effectiveSshAuth("agent", PASSWORD)).toBe("password");
+    expect(effectiveSshAuth("key-file", PASSWORD)).toBe("password");
+    // A key credential with no key file leaves the host's own choice.
+    expect(effectiveSshAuth("password", { kind: "ssh-key", keyPath: "  " })).toBe("password");
+    expect(effectiveSshAuth("agent", null)).toBe("agent");
+  });
+
+  it("puts the vault item before a saved password credential", () => {
+    expect(vaultLinkInEffect("rdp", undefined, PASSWORD, SOURCE)).toBe(true);
+    expect(vaultLinkInEffect("ssh", "agent", PASSWORD, SOURCE)).toBe(true);
+  });
+
+  it("puts a saved SSH key before the vault item", () => {
+    expect(vaultLinkInEffect("ssh", "password", KEY, SOURCE)).toBe(false);
+    expect(vaultSourceToSave("ssh", "password", KEY, SOURCE)).toBeNull();
+  });
+
+  it("is never in effect without a link", () => {
+    expect(vaultLinkInEffect("vnc", undefined, null, null)).toBe(false);
+    expect(vaultSourceToSave("vnc", undefined, null, null)).toBeNull();
+  });
+
+  it("keeps a link on save only where it applies", () => {
+    expect(vaultSourceToSave("vnc", undefined, null, SOURCE)).toEqual(SOURCE);
+    expect(vaultSourceToSave("ssh", "password", null, SOURCE)).toEqual(SOURCE);
+    // Switching to a key or to a Boundary computer clears it, so the vault
+    // password is never offered as something it is not.
+    expect(vaultSourceToSave("ssh", "key-file", null, SOURCE)).toBeNull();
+    expect(vaultSourceToSave("boundary", undefined, null, SOURCE)).toBeNull();
+  });
+
+  it("reads the same from a saved host", () => {
+    const linked = JSON.stringify(SOURCE);
+    const ssh = (auth: string) => ({
+      ...blankHostProfile(),
+      protocol: "ssh",
+      port: 22,
+      sshSettings: JSON.stringify({ v: 1, auth }),
+      credentialSource: linked,
+    });
+    expect(hostSignsInFromVault({ ...blankHostProfile(), credentialSource: linked }, null)).toBe(true);
+    expect(hostSignsInFromVault(ssh("password"), null)).toBe(true);
+    expect(hostSignsInFromVault(ssh("agent"), PASSWORD)).toBe(true);
+    expect(hostSignsInFromVault(ssh("password"), KEY)).toBe(false);
+    expect(hostSignsInFromVault(ssh("key-file"), null)).toBe(false);
+    // A blob this build cannot read is no link here; the shell reports it.
+    expect(hostSignsInFromVault({ ...blankHostProfile(), credentialSource: "{" }, null)).toBe(false);
+    expect(hostSignsInFromVault(blankHostProfile(), null)).toBe(false);
   });
 });

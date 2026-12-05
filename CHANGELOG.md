@@ -10,6 +10,45 @@ to stored data and to the IPC contract between the Rust core and the frontend.
 
 ## [Unreleased]
 
+### Added
+
+* A host can sign in with a login kept in a password manager instead of one
+  saved in DeskVNC. Under "Password from" in the host editor, choose
+  Bitwarden, search for the item and pick it. The host stores only which item
+  it is; the user name and password are read from the vault each time you
+  connect, so a password changed in Bitwarden is the one that is used. This
+  works for VNC, RDP and SSH hosts that sign in with a password, and for the
+  Files panel of an SSH host that does. A link on any other host (a key or an
+  agent for SSH, a Boundary computer) is not followed, however it was saved,
+  and saving the host in the editor removes it.
+* The password manager item comes first: a host linked to one signs in with
+  it even when a saved credential is picked too, and the editor greys out the
+  Credential picker and says so while that is the case. The exception is a
+  saved SSH key, which signs in with its key file and wins over the item.
+* Bitwarden is reached through its command line client, `bw`, which has to be
+  installed and signed in once with `bw login`. DeskVNC asks for the master
+  password when a linked host needs it and keeps the vault unlocked until the
+  app closes or you lock it under Preferences, Security. The master password
+  is handed to `bw` and is not saved.
+* Unlocking or locking a password manager in one window shows in every
+  window.
+* On a host linked to a password manager item, ticking "Remember" after a
+  failed sign in saves what you typed for that host, but the next connect
+  still uses the vault item for as long as the link stays. Remove the link in
+  the host editor to sign in with the typed login. A saved credential the
+  host used is unlinked as before.
+
+### Fixed
+
+* Escape closes only the dialog on top. With the master password dialog open
+  over the host editor, Preferences, a session or its file panel or terminal,
+  one Escape used to close both.
+
+### Known limitations
+
+* The toolbar terminal, an SSH tunnel's own login and the phone app do not
+  read password managers. An agent cannot unlock one.
+
 ## [0.36.14] (2026-12-05)
 
 ### Changed

@@ -87,6 +87,17 @@ them.
   bound as additional authenticated data so they cannot be downgraded.
 - Secrets never touch the profile database. A test asserts that saving a host
   writes nothing sensitive into the SQLite file or its write-ahead log.
+- **Password managers**, as an alternative per host. A profile can point at an
+  item in Bitwarden (`hosts.credential_source`: a provider id, an item id and
+  the item's name, no secret) and the login is fetched from the vault when a
+  session connects. Where it applies (a password sign in) it wins over a
+  saved credential, except an SSH key one; `vault_link_in_effect` in
+  `vnc-store` is the one place that decides. Bitwarden is driven through its
+  `bw` command line client; the master password and the session key travel
+  in the child's environment, never on a command line. Providers implement
+  one trait, `vnc_store::SecretProvider`, and are listed in
+  `ProviderRegistry`. As with the keychain, no password from a provider ever
+  reaches the webview.
 
 ### Discovery
 

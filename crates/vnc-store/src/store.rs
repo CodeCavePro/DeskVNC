@@ -169,6 +169,16 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE hosts ADD COLUMN credential_id TEXT;
     CREATE INDEX idx_hosts_credential ON hosts(credential_id);
     "#,
+    // v7, a host can take its sign in from a password manager instead of
+    // from what DeskVNC saved. The column says which item: a JSON blob of
+    // provider id, item id and the item's name for display. It holds no
+    // secret, and it is NULL for every existing row, which is exactly what
+    // they mean: nothing about a host that never chose a password manager
+    // changes. A build older than this one never names the column in its
+    // upsert, so editing a host there keeps the link, as with v6.
+    r#"
+    ALTER TABLE hosts ADD COLUMN credential_source TEXT;
+    "#,
 ];
 
 /// The canonical form of a host address, for deciding whether two spellings
@@ -298,9 +308,9 @@ impl Store {
                 passthrough, view_only, ssh_tunnel, wol_mac, wol_broadcast, network_id,
                 cert_pin, has_password, thumbnail_at, last_connected, connect_count,
                 created_at, updated_at, protocol, rdp_settings, ssh_settings, mac_session,
-                credential_id
+                credential_id, credential_source
              ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,
-                       ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)
+                       ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)
              ON CONFLICT(id) DO UPDATE SET
                 friendly_name=excluded.friendly_name, address=excluded.address,
                 port=excluded.port, group_id=excluded.group_id, os_hint=excluded.os_hint,
@@ -315,7 +325,8 @@ impl Store {
                 connect_count=excluded.connect_count, updated_at=excluded.updated_at,
                 protocol=excluded.protocol, rdp_settings=excluded.rdp_settings,
                 ssh_settings=excluded.ssh_settings, mac_session=excluded.mac_session,
-                credential_id=excluded.credential_id",
+                credential_id=excluded.credential_id,
+                credential_source=excluded.credential_source",
             params![
                 profile.id,
                 profile.friendly_name,
@@ -351,6 +362,10 @@ impl Store {
                 profile.ssh_settings,
                 profile.mac_session,
                 profile.credential_id.as_deref().filter(|id| !id.is_empty()),
+                profile
+                    .credential_source
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty()),
             ],
         )?;
         tx.execute("DELETE FROM host_tags WHERE host_id = ?1", [&profile.id])?;
@@ -1160,6 +1175,7 @@ fn host_from_row(row: &Row<'_>) -> rusqlite::Result<HostProfile> {
         ssh_settings: row.get("ssh_settings")?,
         mac_session: row.get("mac_session")?,
         credential_id: row.get("credential_id")?,
+        credential_source: row.get("credential_source")?,
     })
 }
 
@@ -1251,6 +1267,7 @@ mod tests {
                 ("hosts", "ssh_settings"),
                 ("hosts", "mac_session"),
                 ("hosts", "credential_id"),
+                ("hosts", "credential_source"),
                 ("history", "protocol"),
             ] {
                 let found: i64 = conn
@@ -2136,7 +2153,8 @@ mod tests {
         );
         // Bump deliberately when a migration is added, so that adding one
         // is a decision recorded here rather than a silent schema drift.
-        assert_eq!(MIGRATIONS.len(), 6);
+        // 7: `hosts.credential_source`, the link to a password manager item.
+        assert_eq!(MIGRATIONS.len(), 7);
 
         let got = store
             .get_host("host-uuid-1")
@@ -2365,6 +2383,96 @@ mod tests {
         store.save_host(&linked).unwrap();
         assert_eq!(
             store.get_host("ssh-1").unwrap().unwrap().credential_id,
+            None
+        );
+    }
+
+    /// A database written by a build with saved credentials is at
+    /// `user_version = 6`. Opening it adds the password manager column and
+    /// leaves every host, linked to a saved credential or not, without a
+    /// vault link, so each signs in as it did.
+    #[test]
+    fn migrating_a_v6_database_links_no_host_to_a_password_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("deskvnc.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            for sql in &MIGRATIONS[..6] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.execute(
+                "INSERT INTO credentials (id, name, kind, username, has_secret)
+                 VALUES ('cred-1', 'Office admin', 'password', 'admin', 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO hosts (id, friendly_name, address, port, has_password, protocol,
+                                    credential_id, created_at, updated_at)
+                 VALUES ('rdp-1', 'Front desk', 'desk.example.com', 3389, 0, 'rdp',
+                         'cred-1', 1000, 1001)",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 6i64).unwrap();
+        }
+
+        let store = Store::open(Some(dir.path().to_path_buf())).unwrap();
+        assert_eq!(
+            store
+                .conn
+                .lock()
+                .query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap() as usize,
+            MIGRATIONS.len()
+        );
+        let got = store.get_host("rdp-1").unwrap().unwrap();
+        assert_eq!(got.credential_source, None, "no old host gains a link");
+        assert_eq!(
+            got.credential_id.as_deref(),
+            Some("cred-1"),
+            "the saved credential link survives"
+        );
+        assert_eq!(got.created_at, 1000);
+    }
+
+    /// The link to a password manager item is stored and read back verbatim,
+    /// can be cleared again, and is absent on a host that never had one. A
+    /// blank one from a webview is no link rather than a broken one.
+    #[test]
+    fn a_credential_source_round_trips_and_clears() {
+        let (_dir, store) = temp_store();
+        let mut host = sample_host("Front desk", "10.0.0.7");
+        store.save_host(&host).unwrap();
+        assert_eq!(
+            store.get_host(&host.id).unwrap().unwrap().credential_source,
+            None
+        );
+
+        let blob = r#"{"provider":"bitwarden","itemId":"abc-123","itemName":"Front desk"}"#;
+        host.credential_source = Some(blob.into());
+        store.save_host(&host).unwrap();
+        let got = store.get_host(&host.id).unwrap().unwrap();
+        assert_eq!(got.credential_source.as_deref(), Some(blob));
+        let source = crate::CredentialSource::parse(got.credential_source.as_deref())
+            .unwrap()
+            .unwrap();
+        assert_eq!(source.provider, "bitwarden");
+        assert_eq!(source.item_id, "abc-123");
+
+        host.credential_source = Some("  ".into());
+        store.save_host(&host).unwrap();
+        assert_eq!(
+            store.get_host(&host.id).unwrap().unwrap().credential_source,
+            None
+        );
+
+        host.credential_source = Some(blob.into());
+        store.save_host(&host).unwrap();
+        host.credential_source = None;
+        store.save_host(&host).unwrap();
+        assert_eq!(
+            store.get_host(&host.id).unwrap().unwrap().credential_source,
             None
         );
     }

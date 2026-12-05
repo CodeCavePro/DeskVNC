@@ -40,7 +40,16 @@ import {
   sshListWslDistros,
 } from "../lib/tauri";
 import { MOCK_LOCAL_KEYS, useMockData } from "../lib/mock";
-import { portOnProtocolChange, portWasTouched, vncTakesUsername } from "../lib/hostDraft";
+import {
+  effectiveSshAuth,
+  portOnProtocolChange,
+  portWasTouched,
+  vaultLinkApplies,
+  vaultSourceToSave,
+  vncTakesUsername,
+} from "../lib/hostDraft";
+import { parseCredentialSource, type CredentialSource } from "../lib/secretProviders";
+import { PasswordSourceField } from "./PasswordSource";
 import { parseConnectTarget } from "../lib/address";
 import {
   blankSavedCredential,
@@ -69,6 +78,13 @@ export interface HostDraft {
   osHint: OsHint;
   password: string;
   hasPassword: boolean;
+  /**
+   * The password manager item this host signs in with, or `null` for a host
+   * that uses what DeskVNC saved itself. An id and a name, never a secret.
+   * Where it applies it wins over `credentialId`, except over a saved SSH key
+   * (see `vaultLinkInEffect` in `lib/hostDraft.ts`).
+   */
+  credentialSource: CredentialSource | null;
   securityPref: string | null;
   /** macOS Screen Sharing: which session to take when someone is at the Mac. */
   macSession: MacSessionPref;
@@ -166,7 +182,15 @@ export function draftFromHost(h: HostProfile | null, prefill?: Partial<HostDraft
     tagIds: h?.tags ?? [],
     osHint: h?.osHint ?? prefill?.osHint ?? "unknown",
     password: "",
-    hasPassword: h?.hasPassword ?? false,
+    // On a host linked to a password manager the stored flag means "will not
+    // ask", which the link makes true with nothing in the keychain. In this
+    // dialog the flag is "a secret is saved in your keychain, leave the box
+    // blank to keep it", and that sentence would appear, untrue, as soon as
+    // such a host was set back to "Saved in DeskVNC". So it starts false
+    // here, and the keychain, which the dialog asks when it opens, is what
+    // raises it.
+    hasPassword: h?.credentialSource ? false : (h?.hasPassword ?? false),
+    credentialSource: parseCredentialSource(h?.credentialSource),
     securityPref: h?.securityPref ?? null,
     macSession: parseMacSessionPref(h?.macSession),
     qualityPref: h?.qualityPref ?? "auto",
@@ -401,6 +425,32 @@ export function HostDialog({
   // switched to a protocol it does not fit. Said under the picker.
   // Only once the list has arrived, so a slow answer is not a deletion.
   const staleLink = loaded && Boolean(d.credentialId) && !linked;
+  // A password manager item, the same order the connect uses: the item wins
+  // over the saved credential, and both over the host's own login, except
+  // that a saved SSH key wins over the item (a vault password is not a key's
+  // passphrase). `canLink` is false where the secret is not an account
+  // password, and a save then drops the link.
+  const canLink = vaultLinkApplies(d.protocol, isSsh ? effectiveSshAuth(ssh.auth, linked) : undefined);
+  const vaultLinked = canLink && d.credentialSource !== null;
+  const dropsLink = d.credentialSource !== null && !canLink;
+  // The provider chosen under "Password from", held here rather than in the
+  // field: after Change, or with a provider chosen and no item picked yet,
+  // nothing is linked, and on a host with a saved credential the field would
+  // otherwise vanish with its search box before a new item could be picked.
+  const [sourceProvider, setSourceProvider] = useState(initial.credentialSource?.provider ?? "");
+  const choosingItem = canLink && d.credentialSource === null && sourceProvider !== "";
+  const sourceField = canLink ? (
+    <PasswordSourceField
+      value={d.credentialSource}
+      onChange={(credentialSource) => set({ credentialSource })}
+      providerId={sourceProvider}
+      onProviderChange={setSourceProvider}
+    />
+  ) : dropsLink ? (
+    <p className="text-xs text-tertiary">
+      {t("The password manager item this host used does not apply to this sign in. Saving unlinks it.")}
+    </p>
+  ) : null;
 
   /**
    * Switching protocol reorganises the form, so it also has to move the port,
@@ -442,7 +492,16 @@ export function HostDialog({
     // of the field.
     const address = parsed.target.address;
     const name = d.friendlyName.trim() || address;
-    onSave({ ...d, address, friendlyName: name, credentialId: staleLink ? null : d.credentialId });
+    // The link is settled here, from the same saved credentials the editor
+    // showed (one made from here included), so the save keeps exactly the
+    // link the editor said would be used and drops one it said would not.
+    onSave({
+      ...d,
+      address,
+      friendlyName: name,
+      credentialId: staleLink ? null : d.credentialId,
+      credentialSource: vaultSourceToSave(d.protocol, isSsh ? ssh.auth : undefined, linked, d.credentialSource),
+    });
   };
 
   return (
@@ -582,12 +641,18 @@ export function HostDialog({
           it (issue #98). Only the ones this protocol can use are offered. With
           one chosen, the host's own user name and password boxes go away:
           they would be ignored, and a box that is ignored is a lie.
+
+          A password manager item wins over a saved credential, so while one
+          is linked the picker is greyed out and says so. Hiding the item
+          behind a credential that is not used would be the same lie.
         */}
         {credCaps ? (
           <Field
             label={t("Credential")}
             hint={
-              linked
+              vaultLinked
+                ? t("This host signs in with the password manager item below, which wins over a saved credential. Set Password from to Saved in DeskVNC to pick one.")
+                : linked
                 ? `${describeCredential(linked)} ${t("Changing {name} changes it for every host that uses it.", { name: linked.name })}`
                 : staleLink
                   ? t("The saved credential this host used is gone or does not work with this protocol. Pick another, or enter one for this host.")
@@ -598,6 +663,7 @@ export function HostDialog({
           >
             <Select
               aria-label={t("Credential")}
+              disabled={vaultLinked}
               value={linked ? linked.id : ""}
               onChange={(e) => {
                 const v = e.target.value;
@@ -619,7 +685,14 @@ export function HostDialog({
           </Field>
         ) : null}
 
-        {linked ? null : (
+        {/*
+          With a saved credential the host's own boxes go, and so does the
+          choice of a password manager item, unless one is already linked:
+          then it wins, and has to stay in sight, also while a new item is
+          being picked after Change. A saved SSH key wins over the item, and
+          the note says the save will drop it.
+        */}
+        {linked ? (vaultLinked || dropsLink || choosingItem ? sourceField : null) : (
           <>
         {/*
           The logon fields are driven by capability, not by protocol name:
@@ -631,7 +704,8 @@ export function HostDialog({
           choice. A logon is user first, so the name field sits above the
           password rather than beside the security type.
         */}
-        {showVncUser ? (
+        {/* A linked item brings its own user name and password. */}
+        {showVncUser && !vaultLinked ? (
           <Field
             label={t("User name")}
             hint={
@@ -658,7 +732,7 @@ export function HostDialog({
             />
           </Field>
         ) : null}
-        {caps.username ? (
+        {caps.username && !vaultLinked ? (
           caps.domain ? (
             <div className="grid grid-cols-2 gap-3">
               <Field
@@ -774,7 +848,8 @@ export function HostDialog({
           one slot as whichever the auth kind says it is, so the label is what
           has to change, not the storage.
         */}
-        {isSsh && ssh.auth === "agent" ? null : (
+        {sourceField}
+        {(isSsh && ssh.auth === "agent") || vaultLinked ? null : (
           <Field
             label={
               isSsh && ssh.auth === "key-file"

@@ -112,6 +112,20 @@ pub struct HostProfile {
     /// that predates the field still saves.
     #[serde(default)]
     pub credential_id: Option<String>,
+    /// Which password manager item this host signs in with, as JSON
+    /// (`{provider, itemId, itemName}`), or `None` for a host that uses what
+    /// DeskVNC saved.
+    ///
+    /// An id and a display name, never a secret: the login is fetched from
+    /// the password manager when a session connects. Opaque to the store on
+    /// the same terms as [`HostProfile::rdp_settings`];
+    /// [`crate::CredentialSource::parse`] is the typed reader, and
+    /// [`crate::vault_link_in_effect`] decides whether a connect uses it
+    /// rather than [`HostProfile::credential_id`] or the host's own login.
+    /// `serde(default)` for the same reason as the fields above: an older
+    /// webview omits it.
+    #[serde(default)]
+    pub credential_source: Option<String>,
 }
 
 impl HostProfile {
@@ -172,6 +186,7 @@ impl Default for HostProfile {
             ssh_settings: None,
             mac_session: None,
             credential_id: None,
+            credential_source: None,
         }
     }
 }

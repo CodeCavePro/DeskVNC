@@ -51,12 +51,21 @@ export const TRANSLATED = [
   "lib/macSession.ts",
   "components/SavedCredentials.tsx",
   "lib/savedCredentials.ts",
+  "components/SignInSection.tsx",
+  "components/LoginFields.tsx",
+  "components/PasswordSource.tsx",
+  "components/SignInWithDialog.tsx",
+  "components/PendingChanges.tsx",
+  "lib/signIn.ts",
+  "lib/credentials.ts",
+  "lib/secretProviders.ts",
   "lib/updates.ts",
 ];
 
 /**
  * Text that is the same in every language. Protocol names and address
- * schemes stay as they are by design, and so does the product's name.
+ * schemes stay as they are by design, and so does the product's name. So do
+ * Bitwarden and its command line client, bw: the names a person searches for.
  */
 const ALLOWED = new Set<string>([
   "DeskVNCViewer",
@@ -67,6 +76,8 @@ const ALLOWED = new Set<string>([
   "SFTP",
   "Boundary",
   "Wake-on-LAN",
+  "Bitwarden",
+  "bw",
   "ssh://",
   "vnc://",
   "rdp://",

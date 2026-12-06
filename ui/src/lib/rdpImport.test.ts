@@ -73,7 +73,7 @@ describe("draftFromRdpImport", () => {
     const d = draftFromRdpImport(imported());
     expect(d.rdpUser).toBe("operator");
     expect(d.rdpDomain).toBe("EXAMPLE");
-    expect(d.password).toBe("");
+    expect(d.signIn.password).toBe("");
     expect(d.hasPassword).toBe(false);
   });
 

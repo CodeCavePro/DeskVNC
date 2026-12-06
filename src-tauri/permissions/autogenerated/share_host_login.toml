@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-share-host-login"
+description = "Enables the share_host_login command without any pre-configured scope."
+commands.allow = ["share_host_login"]
+
+[[permission]]
+identifier = "deny-share-host-login"
+description = "Denies the share_host_login command without any pre-configured scope."
+commands.deny = ["share_host_login"]

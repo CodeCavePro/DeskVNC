@@ -297,11 +297,11 @@ never erase a saved credential's secret.
 | Command | JS call | Returns |
 |---|---|---|
 | `list_saved_credentials` | `invoke("list_saved_credentials")` | `SavedCredential[]`, by name |
-| `save_saved_credential` | `invoke("save_saved_credential", { credential, secret? })` | `SavedCredential` as stored |
+| `save_saved_credential` | `invoke("save_saved_credential", { credential, secret?, login?, vaultUpdate? })` | `SavedCredential` as stored |
 | `delete_saved_credential` | `invoke("delete_saved_credential", { credentialId, keepOnHosts })` | `string[]`: ids of the hosts that were unlinked |
 
 `SavedCredential` is `vnc_store::CredentialProfile`:
-`{ id, name, kind, username?, domain?, keyPath?, hasSecret, createdAt, updatedAt }`.
+`{ id, name, kind, username?, domain?, keyPath?, hasSecret, vault, nameFollowsItem, createdAt, updatedAt }`.
 `kind` is `"password"` (fits VNC, RDP and SSH) or `"ssh-key"` (SSH only);
 `domain` is read by RDP only and `keyPath` by `ssh-key` only. Nothing in it is
 secret: the password or key passphrase is `secret`, sent JS to Rust only, and
@@ -312,6 +312,62 @@ secret is forgotten (a password is not a passphrase). A locked encrypted
 file parks the secret as `save_password` does and the call fails with the
 locked message after the row is saved.
 
+The Logins screen sends `login` (a `LoginInput`, below, for a row kept in
+DeskVNC) or `vaultUpdate` (`{ userName?, password?, addHostAddress?,
+expectedRevision? }`, for a row kept in a password manager) instead of
+`secret`. Either runs the editor's order: a new secret first (refused, not
+parked, on a locked file), then the item, then the row. A `userName` is
+stored whole and drops the legacy `domain`; a kept one folds the domain
+in. `vaultUpdate.addHostAddress` is `invalid` here, since no single host
+is being saved, and so is clearing an item's password. A new row naming
+an item that already has one answers that row (find-or-create). A row
+kept in a password manager may be pointed at another item. The errors
+stay sentences.
+
+`vault` says where the user name and password live: `null` for DeskVNC's own
+store, as above, or `{ provider, itemId, itemName, username, uris, seenAt }`
+(`vnc_store::VaultRef`) for an item in a password manager, read at each
+connect; see [below](#saved-credentials-kept-in-a-password-manager). It names
+the item and holds no secret. It is `#[serde(default)]`, so a webview that
+predates it, or sends `null`, saves a credential kept in DeskVNC. Saving one
+with `vault` set:
+
+- `kind` must be `"password"`; an SSH key credential is kept in DeskVNC only.
+- `provider` and `itemId` must be non-blank; they are stored trimmed, and a
+  blank `itemName` is stored as `null`. `itemName`, `username` and `uris`
+  are a display cache of the item as last seen (`seenAt`, seconds), never
+  used to sign in; `describe_vault_item` refreshes them. `nameFollowsItem`
+  says the row's own name is the item's and follows it.
+- `secret` must be absent or empty.
+- `username`, `domain` and `keyPath` are stored as `null` and `hasSecret` as
+  false, whatever was sent.
+- A credential whose secret DeskVNC keeps is not re-pointed: that is a move,
+  `move_login_to_vault`, which checks the item first. One with no secret
+  may be.
+
+Moving a credential back to DeskVNC (`vault: null`) writes the three columns
+as `null`, and `hasSecret` is whether a `secret` came with it; an empty
+credential asks until one is saved. A row with only one of provider and item
+id (a hand edit) reads as `vault: null` with no secret, so its hosts ask.
+
+The refusals reach the webview as these exact strings:
+
+| When | Error |
+|---|---|
+| `vault` set and a `secret` sent | `invalid data: a credential kept in a password manager has no password in DeskVNC` |
+| `vault` set and `kind` is not `"password"` | `invalid data: a credential kept in a password manager signs in with a password, not an SSH key` |
+| `vault` set and `provider` or `itemId` blank | `invalid data: a credential kept in a password manager needs an item` |
+| `move_login_to_vault` while the encrypted file is locked | `unlock DeskVNC's saved passwords first, so the password kept for this credential can be removed` (`store-locked`) |
+| `keepOnHosts` on a credential kept in a password manager | `invalid data: a credential kept in a password manager is not copied onto its hosts; delete it and they will ask` |
+| `vault` set on a credential whose secret DeskVNC keeps | `DeskVNC keeps this login's password; use Move to Bitwarden to keep it in the password manager instead.` |
+| a move into an item that hides passwords | `Bitwarden hides this item's password from you, so DeskVNC cannot move a login into it.` (`password-hidden`) |
+| a copy from an item that hides passwords | `Bitwarden hides this item's password from you, so DeskVNC cannot copy it.` (`password-hidden`) |
+| a move or copy into a read only, archived, trashed or missing item | the provider's code: `no-edit-permission`, `archived`, `in-trash`, `item-missing` |
+
+The locked one deliberately matches neither `/credential store is locked/i`
+nor `/is locked; unlock it/i`, the patterns the webview reads as a locked
+store.
+
 Every connect path resolves a host through `vnc_store::resolve_host_credentials`:
 the host's own entry, with the saved credential written over the fields its
 protocol reads (VNC `vncPassword` and the `vencrypt*` pair, RDP `rdp*`, SSH
@@ -321,19 +377,370 @@ passphrase are untouched. An `ssh-key` credential also sets the SSH auth kind
 to key file and its `keyPath`, in the terminal and in the Files sidecar.
 
 When a linked host's sign in fails and the person types something else at
-the prompt with "remember" ticked, the typed credential is saved on that host
-and the host is unlinked; the saved credential and its other hosts are left
-alone.
+the prompt, the prompt says where it goes with `saveTypedLogin` (see
+[`provide_credentials`](#provide_credentials--cancel_credentials)): the
+host's own login, which unlinks the host, visibly; the shared login, which
+every host using it then signs in with; or the item. Nothing is ever saved
+somewhere else than the prompt said.
 
 `delete_saved_credential` unlinks every host that used the credential in one
 transaction and removes its secret. With `keepOnHosts`, each of those hosts
 first gets its own copy (and, for a key, the key file in its SSH settings),
 so it keeps connecting; a copy that cannot be written (the store is locked)
 fails the call before anything is deleted. Without it, those hosts ask on
-their next connect.
+their next connect. A credential kept in a password manager has nothing to
+copy, so `keepOnHosts: true` on one is refused before anything changes.
+Deleting it never changes anything in the password manager.
 
-The agent plane's `hosts.list` counts a saved credential with a secret in
-`credentialStored` and sends nothing else about it.
+The agent plane's `hosts.list` counts a saved credential with a secret, or
+one kept in a password manager, in `credentialStored` and sends nothing else
+about it: not which item, nor its name.
+
+### Saved credentials kept in a password manager
+
+A host signs in from a password manager by naming, with `credentialId`, a
+saved credential whose `vault` is set. Whether it does is decided in one
+place, `vnc_store::linked_vault_item`, and every connect path asks it. It
+returns the item when the credential the host names fits the host's protocol
+(so never on a Boundary computer) and is a password credential with a
+`vault`; for anything else, including a dangling id, it returns none and the
+host resolves as described above. A store error while deciding is logged and
+read as none, so that connect asks; it never signs in as someone else.
+
+A credential kept in a password manager is a password credential, so an SSH
+host that picks one signs in with a password, exactly as with a password
+credential kept in DeskVNC. An SSH host on a key or an agent names no
+password credential and never reaches a vault.
+
+What a connect signs in with, in order:
+
+1. The host's own entry.
+2. The saved credential written over it. For a credential kept in a password
+   manager that blanks the fields its protocol reads, since DeskVNC holds no
+   user name or password for it.
+3. The item's user name and password, fetched in Rust (`linked_credentials`)
+   and laid over that result with the protocol's own sign in fields removed.
+   What an item has no slot for, an RD Gateway password or an SSH key's
+   passphrase, is still read from DeskVNC's store. The user name goes to the
+   driver whole: for RDP a `DOMAIN\user` name is not split here.
+
+An RDP logon's domain has one order, `rdp_core::logon_account` (from
+`rdp-auth`): a `DOMAIN\` prefix in the user name wins, then the profile's
+configured domain, then a stored legacy one; a user principal name
+(`alice@corp.example`) is whole with no domain. The editor and the prompt
+describe the logon with a copy of it in `ui/src/lib/credentials.ts`, tested
+against the same table.
+
+A connect that asks to be prompted (`ignoreStoredCredentials: true`) does not
+read the item, and still leaves those sign in fields out, so the prompt opens
+without a user name rather than with an account saved before.
+
+When the item cannot be fetched the connect fails, and the error begins
+`password-manager-link: ` followed by the provider's sentence; an item that
+is gone reads `password-manager-link: Bitwarden: the linked item is no longer
+in the vault; choose another item in the host's Sign in section`, and one
+in the trash reads `... the linked item is in Bitwarden's trash; restore it
+or choose another item in the host's Sign in section`: a deleted item no
+longer signs in. Archived, read only and password hidden items still do.
+That prefix is a
+contract: `diagnose.ts` keys on it so that a locked vault is not read as a
+rejected password, and the Reconnect it offers does not ask for one. A locked
+provider also sends [`secret-provider-locked`](#secret-provider-locked-a-connect-that-needed-a-locked-vault)
+to the window that asked, which asks for the master password.
+
+The Files panel of an SSH host (`files_connect` and an agent's sidecar) takes
+the same user name and password. No other protocol has one.
+
+Not covered: the toolbar terminal (`ssh_connect`), an SSH tunnel's own login
+(`tunnel::establish`), the WSL distro list and the phone app read DeskVNC's
+own store only, so they ask. An agent cannot unlock a password manager; a
+connect it starts while one is locked fails with the error above.
+Bitwarden's master password reprompt on an item is not honoured.
+Not in this version either: adding hosts from Bitwarden items, an SSH agent
+sign in with a shared or vault user name, and an RD Gateway login from a
+shared or vault login.
+
+### Saving a host's sign in, `commands/signin.rs`
+
+| Command | JS call | Returns |
+|---|---|---|
+| `save_host_sign_in` | `invoke("save_host_sign_in", { host, signIn, gatewayPassword?, tunnelPassphrase?, deleteOwnLogin? })` | `SaveOutcome` |
+| `describe_vault_item` | `invoke("describe_vault_item", { provider, itemId, credentialId? })` | `ItemDescription` |
+| `vault_destinations` | `invoke("vault_destinations", { provider })` | `Destinations` |
+| `move_login_to_vault` | `invoke("move_login_to_vault", { credentialId, provider, target, passwordChoice, userNameChoice, marker? })` | `MoveOutcome` |
+| `copy_login_from_vault` | `invoke("copy_login_from_vault", { credentialId })` | `{ credentialId }` |
+| `share_host_login` | `invoke("share_host_login", { hostId, name })` | `{ credentialId }` |
+| `assign_sign_in` | `invoke("assign_sign_in", { hostIds, credentialId?, vaultItem? })` | `{ assigned, skipped, credentialId }` |
+| `sign_in_target` | `invoke("sign_in_target", { sessionId })` | `SignInTarget` |
+
+Once its arguments are read, every one of them rejects with a `SignInError`,
+an object, not a string: `{ stage, code, message, createdItemId?, marker?,
+hostSaved? }`. Arguments that do not match the shapes below reject with
+Tauri's own error string instead, before the command runs; the Rust tests
+read fixtures shaped as `ui/src/lib/types.ts` builds them, so a rename on
+one side fails there. `stage` is `"validate"`, `"vault"`, `"database"` or
+`"keychain"`: everything before it was written and nothing after it was. For
+the vault stage `code` is the provider's code (below); otherwise it is one of
+`invalid`, `host-missing`, `credential-missing`, `does-not-fit`,
+`unsupported`, `store-locked`, `too-large`, `db`, `keychain` or
+`password-hidden`. `message` is a sentence for the person. `hostSaved: true`
+marks the one keychain error after the database step of `save_host_sign_in`:
+the host and its login are saved and only the host's own password is not.
+The steps after it still run (a moved login's old secret is deleted, a
+shared host's own copy cleared), and after a create it also carries
+`createdItemId` and `marker`. Every other keychain error came before the
+database step and saved nothing.
+
+**No answer and no error carries a password**, not one typed, not one read
+from the keychain, not one read from an item, and no answer says whether two
+passwords are equal unless the person could read both (see the move, below).
+A test serializes every answer and error of the module, and the
+`typed-login-not-saved` payload, and looks for each of the three.
+
+Every command here that writes holds one process-wide lock,
+`AppState::sign_in_writes`, and so does the prompt's save after a connect, so
+two windows, or a window and a connect, cannot interleave a vault write and a
+find-or-create on the same item. After a write that succeeded, every window
+hears [`credentials-changed`](#credentials-changed-a-host-or-a-shared-login-changed).
+
+#### `SecretChange`, `LoginInput` and `SignInPlan`
+
+A secret box is a `SecretChange`: `{ action: "keep" }`, `{ action: "set",
+value }` or `{ action: "clear" }`. Keep leaves what is stored, set replaces
+it, clear empties it. A set with an empty value is read as clear, never as a
+saved empty password. A password manager item always keeps a password, so
+clear on a vault plan is `invalid`.
+
+`LoginInput` is `{ userName?, password?, keyPath?, passphrase?, vncSlot? }`.
+`userName` absent keeps the stored one, `""` clears it, anything else is
+stored whole as typed: an RDP `CORP\alice` is one value. `password` and
+`passphrase` are `SecretChange`s and default to keep. `keyPath` is for a
+shared key login only; a host's own key path is in `sshSettings`. `vncSlot`
+is `"password-only"` or `"account"`; absent, a user name means the account.
+
+`signIn` is a `SignInPlan`, tagged by `source`:
+
+- `{ source: "keep" }`: the sign in is left as it is.
+- `{ source: "host", login }`: the host's own login.
+- `{ source: "credential", credentialId, edit? }`: a shared DeskVNC login,
+  with `edit: { name?, login? }` changing it in the same save.
+- `{ source: "newCredential", name, kind, login, copyFromHost? }`: a new
+  shared login. With `copyFromHost` the login is the host's own saved one,
+  read in Rust, and the host's own copy is cleared last ("Share this login
+  with other hosts").
+- `{ source: "vaultItem", provider, itemId, itemName?, username?, targets?, update? }`:
+  an item picked in the editor. `username` and `targets` are what the picker
+  showed; they only fill the row's display caches, are checked again in Rust
+  (a user in an address is dropped), and never sign anyone in.
+  `update: { userName?, password?, addHostAddress?, expectedRevision? }`
+  changes the item first.
+- `{ source: "newVaultItem", provider, itemName, destination, login, addHostAddress?, copyFromHost?, marker?, createdItemId? }`:
+  a new item. `addHostAddress` defaults to true. With `copyFromHost` the
+  user name and password are the host's own, read in Rust; `login` must
+  then change nothing.
+- `{ source: "moveCredential", credentialId, provider, target, passwordChoice?, userNameChoice?, marker? }`:
+  the editor's "Save and Move to Bitwarden", the body of
+  `move_login_to_vault` run inside the save.
+
+`destination` is `{ organizationId?, collectionIds, folderId? }`.
+
+The address the vault gets for a host is always built in Rust, from the
+saved host's protocol, address and port (`VaultTarget::for_host`), and is
+written with Bitwarden's Host match, so a browser offers the login only on
+that host and port. The webview never sends a URI to write.
+
+#### `save_host_sign_in`
+
+One order for every save. Each stage starts only when the one before it
+succeeded:
+
+1. **Validate**, reads only: the host passes `save_host`'s checks; the plan
+   fits the protocol (a key never signs in to RDP or VNC, a vault login is
+   a password); user names are at most 512 bytes; a provider that cannot do
+   what the plan needs is `unsupported`. `tunnelPassphrase` is refused for
+   an SSH host, whose key passphrase is part of its login.
+2. **A new shared secret first**, for `newCredential` and a `credential`
+   edit that sets one, under `credential:<id>`. A locked encrypted file
+   refuses here (`stage: keychain, code: store-locked`) rather than parking
+   the secret, so a row never claims a secret that is not there.
+3. **The vault**: a create, an item update, or a move. A failure changes
+   nothing local.
+4. **The database**, one transaction: the host row, and the shared login or
+   vault row it names.
+5. **The host's own keychain entry**, then the host's `hasPassword`. A locked
+   encrypted file parks this write and the save succeeds with the warning
+   `keychain-parked`; any other failure is `stage: keychain`.
+6. `credentials-changed`.
+
+The host's own fields, by protocol:
+
+- RDP: a `userName` sets `rdpUser` to the whole box and clears `rdpDomain`
+  in the same write. A kept user name touches neither. **`rdpDomain` is
+  cleared only together with `rdpUser`**: the legacy domain belongs to the
+  user name beside it.
+- SSH: `sshUser`, and `sshPassword` or `sshPassphrase` by the auth kind.
+- VNC: `password-only` writes `vncPassword` and clears the `vencrypt*` pair;
+  `account` writes the pair and clears `vncPassword`. A kept password clears
+  nothing.
+
+`gatewayPassword` writes the host's `rdgPassword`, whatever the plan.
+`tunnelPassphrase` writes a VNC or RDP host's `sshPassphrase`.
+`deleteOwnLogin`, with a shared or vault plan, clears the protocol's own sign
+in fields on the host; the gateway password and a tunnel passphrase stay.
+
+The answer is `{ status: "saved", host, credentialId, createdItemId,
+warnings }` or, for a move into an item that differs, `{ status:
+"needsChoice", passwordDiffers, userNameDiffers, itemUserName,
+loginUserName }`, with **nothing written anywhere**, the host included. The
+same Save is sent again with the choices filled. `warnings` holds codes:
+`reconciled` (the provider was slow and the item it made is linked),
+`keychain-parked`, `share-left-own-login` (the login is shared but the
+host's own copy could not be removed), `old-secret-kept` (the move stands,
+and DeskVNC's old copy stays unused).
+
+A plan that creates an item sets `marker` on every vault-stage error, and a
+database error after the create also carries `createdItemId`. The webview
+keeps both and sends them again: with `createdItemId` the vault stage is
+skipped; with `marker` the provider looks for an item carrying it before it
+creates one, so a create that timed out is linked, not made twice. The
+marker is also the new row's id.
+
+#### `describe_vault_item` and `vault_destinations`
+
+`describe_vault_item` reads an item for the editor: `{ state, id, name,
+username, uris, uriCount, targets, organization, collections, folderId,
+readOnly, hidePasswords, hasPassword, hasTotp, passkeys, marked, revision,
+stale }`. `state` is `usable`, `read-only`, `archived`, `password-hidden`,
+`not-a-login`, `missing` or `in-trash`; `organization` and each of
+`collections` are `{ id, name }`; `hasTotp` and `passkeys` are a flag and a
+count. The provider syncs first when its last sync is older than 30
+seconds; `stale` says that sync failed. With `credentialId` the row's
+caches follow what was read and `credentials-changed` is sent when they
+changed. A locked provider is `stage: vault, code: locked`; this command
+never sends `secret-provider-locked`.
+
+`vault_destinations` is where a new item can go:
+`{ folders: [{ id, name }], organizations: [{ id, name, collections }] }`.
+
+#### `move_login_to_vault`
+
+For the Logins screen; the editor runs the same body as the
+`moveCredential` plan. `target` is `{ create: { itemName, destination } }`
+or `{ itemId }`; the choices are `"keepItem"`, `"replaceWithDeskvnc"` or
+`null`.
+
+1. The row must be a DeskVNC password login with a saved secret.
+2. Its secret is read in Rust. Locked is `stage: keychain, code:
+   store-locked`, refused.
+3. The addresses of every host using it, built in Rust, at most 10.
+4. Create: the item gets the joined user name, the secret and the addresses;
+   the marker is `marker` or a fresh id, never the row id, which a
+   login copied back and moved again still has. An existing item is described
+   first, and **refused before its password is read** when it hides
+   passwords (`password-hidden`), is read only (`no-edit-permission`),
+   archived, in the trash, not a login or missing, and refused (`invalid`)
+   when another saved login already names it, since the two rows would be
+   merged on the next open without a word. Then the passwords are
+   compared in Rust in constant time and the user names exactly; a
+   difference with no choice answers `needsChoice` with no write.
+   `replaceWithDeskvnc` writes DeskVNC's value to the item, `keepItem`
+   leaves the item's. Missing addresses are added in the same update.
+5. The row now names the item, same id, so every host follows.
+6. DeskVNC's copy of the secret is deleted last; a failure is the warning
+   `old-secret-kept`.
+
+Answers `{ status: "moved", credentialId, itemId, warnings }` or the
+`needsChoice` shape above.
+
+#### `copy_login_from_vault`, `share_host_login`, `assign_sign_in`
+
+`copy_login_from_vault` describes the item first and refuses, before its
+password is read, when the item hides passwords (a copy on disk could be
+read with the system's tools). Then the password goes to `credential:<id>`
+(locked is refused, not parked) and the row becomes a DeskVNC login with the
+item's user name. The item is not touched.
+
+`share_host_login` makes the host's own saved login a shared one: the secret
+first, then the row and the host's link in one transaction, then the host's
+own fields cleared (a failure there is a warning only). An SSH host on a key
+file makes a key login. The user name is the RDP one joined with its legacy
+domain.
+
+`assign_sign_in` points many hosts at one login: exactly one of
+`credentialId` (`null` means each host's own login) and `vaultItem: {
+provider, itemId, itemName, username?, targets? }` (find-or-create). A host
+the login does not fit, or that is not there, is listed in `skipped: [{
+hostId, reason }]`, where `reason` is a code the webview words: `"missing"`
+(the host is gone), `"key-only"` (a key login, and the host does not sign in
+with a key) or `"does-not-fit"` (the host cannot use a saved login). A
+picked item's row is found or made only once a host takes it, so when none
+does nothing is made and `credentialId` is `null`. One transaction; the
+hosts' own logins stay.
+
+#### `sign_in_target`
+
+For the prompt, no secret: `{ kind, credentialId, name, hostCount, userName,
+provider, organization, readOnly, passwordHidden, state }`. `kind` is
+`"own"`, `"shared"` or `"vault"`. For a vault login the item is described
+when the provider is unlocked; otherwise `organization` is `null` and
+`userName` is the row's cache. A session that has ended is `invalid`.
+
+## Password managers, `commands/providers.rs`
+
+| Command | JS call | Returns |
+|---|---|---|
+| `secret_providers` | `invoke("secret_providers")` | `ProviderInfo[]`: `{ id, name, state, account, detail, capabilities }`. `state` is `"ready" \| "locked" \| "signed-out" \| "not-installed" \| "error"`; `account` and `detail` are `string \| null`. |
+| `unlock_secret_provider` | `invoke("unlock_secret_provider", { provider, masterPassword })` | `void`. Rejects with the provider's sentence on a wrong master password. Also granted to session windows. |
+| `lock_secret_provider` | `invoke("lock_secret_provider", { provider })` | `void` |
+| `search_secret_provider` | `invoke("search_secret_provider", { provider, query, near? })` | `VaultItem[]`, at most 50. Never a password. |
+
+`provider` is a provider id: `"bitwarden"` is the only one this version
+ships. `capabilities` is `{ describe, destinations, create, update,
+marker }`, each a boolean: what the provider can do beyond search and sign
+in. The editor offers a write only when the provider can do it, and Rust
+refuses one it cannot (`unsupported`). As with the keychain, **no password from a
+provider is ever returned to the webview**: there is no command that fetches a
+login, only the connect paths do, in Rust.
+
+`VaultItem` is `{ id, name, username, targets, matchesHost }`. `username` is
+`string | null`. `targets` are the machines the item's login URIs name, in
+the item's order, deduplicated and at most 10, each
+`{ scheme, address, port }`: `scheme` is lower case or `null` when the URI
+had no `://`, `address` is the host as written with no brackets or user
+info, and `port` is a number or `null`. A URI that names no machine (an app
+id, a blank or malformed one) is left out. Item names, user names and these
+targets reach the webview; passwords do not.
+
+`near` is an optional `{ address, port?, scheme? }`, the host being edited. With it,
+an item matches when one of its targets names the same host, compared with
+`normalize_address` (case and a trailing dot ignored, brackets around an IPv6
+`near` address dropped), with no DNS and no folding of a short name into a
+full one. The scheme and the
+provider's own URI match types are ignored. Matching items come first, ranked:
+
+1. Same host and same port, or the target has a port and `near` gives none.
+2. Same host, and the target names no port.
+3. Same host, another port.
+
+Each group keeps the provider's order, and `matchesHost` is set on every item
+in them. The cap of 50 is applied after ranking.
+
+- `query` non-blank: the provider searches the text; matching items come
+  first, then the rest.
+- `query` blank and `near.address` non-blank: the provider searches the
+  address's first label (`srv01` for `srv01.corp.example`, an IP address
+  whole), and only matching items are returned. This is the list a host's
+  editor shows before anything is typed.
+- Otherwise `[]`, and no process starts.
+
+Writes to an item (`save_host_sign_in`, `move_login_to_vault`,
+`save_saved_credential`) and `describe_vault_item` are in
+[Saving a host's sign in](#saving-a-hosts-sign-in-commandssigninrs). A
+provider failure there carries one of these codes: `locked`,
+`not-installed`, `signed-out`, `item-missing`, `not-a-login`,
+`password-hidden`, `no-edit-permission`, `org-policy`, `archived`,
+`premium-required`, `in-trash`, `changed-elsewhere`, `timeout`,
+`unsupported` or `error`.
 
 ---
 
@@ -392,7 +799,8 @@ Results stream as events; these commands do not return hosts.
 | `release_all_keys` | `invoke("release_all_keys", { sessionId })` | `void` |
 | `capture_thumbnail` | raw body, see below | `void` |
 | `trust_certificate` | `invoke("trust_certificate", { sessionId, fingerprint, permanent })` | `void` |
-| `provide_credentials` | `invoke("provide_credentials", { sessionId, username, password, save })` | `void` |
+| `provide_credentials` | `invoke("provide_credentials", { sessionId, username?, domain?, password, save, saveTypedLogin? })` | `void` |
+| `sign_in_target` | `invoke("sign_in_target", { sessionId })` | `SignInTarget`, see [`sign_in_target`](#sign_in_target) |
 | `cancel_credentials` | `invoke("cancel_credentials", { sessionId })` | `void` |
 | `choose_mac_session` | `invoke("choose_mac_session", { sessionId, share })` | `void`, see `mac-session-choice` below |
 | `session_credential_state` | `invoke("session_credential_state", { sessionId })` | `SessionCredentialState`, see below |
@@ -528,7 +936,23 @@ The answer to a `credentials-required` event (PRD/10 §3.4). The session is
 **paused inside the handshake** until one of these arrives, it does not fail
 the connection and ask afterwards.
 
-Accepts `{ sessionId, username?, domain?, password, save }`.
+Accepts `{ sessionId, username?, domain?, password, save, saveTypedLogin? }`.
+
+- `saveTypedLogin` says where a login that works is kept: `"none"`,
+  `"host"` (the host's own; a host that named a shared login or an item
+  is unlinked, which the prompt said), `"credential"` (the shared login
+  the host names) or `"vault"` (the item it names). Absent, `save: true`
+  means `"host"` and `false` means `"none"`. Which login or item is
+  read from the store in Rust when the answer arrives, never sent. When it
+  is written, after the connect is proven, the host must still name that
+  same login or item; if it does not, nothing is written anywhere, never
+  the host's own login instead, and the session's windows hear
+  [`typed-login-not-saved`](#typed-login-not-saved-a-typed-login-was-not-kept)
+  with `target-changed`. A user name and a separate `domain` are joined
+  into one `DOMAIN\user` before any write, so an item never loses its
+  domain. The write holds `sign_in_writes`, and every window hears
+  `credentials-changed`. There is no command to retry a failed save: that
+  would need the typed password kept in Rust.
 
 - `username` is `null` for `kind: "password-only"`; send the typed value for
   `"username-and-password"`.
@@ -548,15 +972,17 @@ Accepts `{ sessionId, username?, domain?, password, save }`.
   keychain only when that session reaches `SessionState::Connected`. A password
   the server rejects, a cancelled prompt, a failed connect and a closed session
   all drop the intent unwritten. **A password is never persisted until it has
-  been proven to work.**
-- On success the shell writes a `StoredCredentials` merged over whatever the
-  host already had (so an SSH passphrase, and the other protocol's password,
-  survive). For VNC: `vencryptUser`/`vencryptPass` when a username was
-  supplied, otherwise `vncPassword`. For RDP: `rdpUser`, `rdpDomain` and
-  `rdpPassword`, replaced as a triple rather than merged field by field,
-  because the three were proven together and keeping an old domain beside a
-  new username would store a credential that has never worked anywhere. It
-  also flips the profile's `hasPassword` flag via `save_host`.
+  been proven to work.** The held password is wiped when the intent is
+  dropped, written or not.
+- On success, for the host's own login, the shell writes a
+  `StoredCredentials` merged over whatever the host already had (so an SSH
+  passphrase, and the other protocol's password, survive). For VNC:
+  `vencryptUser`/`vencryptPass` when a username was supplied, otherwise
+  `vncPassword`. For RDP: `rdpUser` as the joined `DOMAIN\user` and
+  `rdpPassword`, with `rdpDomain` cleared in the same write, because the
+  two were proven together and keeping an old domain beside a new username
+  would store a credential that has never worked anywhere. It also flips
+  the profile's `hasPassword` flag.
 - **For RDP, reaching `connected` is not always proof.** With NLA on it is:
   CredSSP either authenticates or the connection fails. With NLA off the
   credentials go out in the Client Info PDU and Windows evaluates them inside
@@ -754,6 +1180,42 @@ Emitted to every window when a save reached the encrypted credential file
 while it was locked. The shell keeps the credential in memory and writes it
 when `unlock_credentials` succeeds; the main window asks for the master
 password. Payload: `{ "hostId": "…" }`.
+
+### `secret-provider-locked`, a connect that needed a locked vault
+
+Emitted when a host signs in with a password manager item and that provider
+is locked, to the window of the connect that needed the vault: the window that
+called `connect_session` (the main window for a tabbed session, the
+`session-*` window otherwise) or `files_connect`, or, when an agent opened a
+session's Files sidecar, that session's window, even though nobody there
+started a connect. The connect has already failed with a
+`password-manager-link: ` error; the window asks for the master password and
+the person connects again. Payload:
+`{ "provider": "bitwarden", "name": "Bitwarden" }`.
+
+### `credentials-changed`, a host or a shared login changed
+
+Emitted to every window after a write in `commands/signin.rs`,
+`save_saved_credential`, or the prompt's save after a connect, so a
+Library, an editor or a Logins screen that shows one of them reads it
+again. Payload: `{ "hostIds": ["…"], "credentialIds": ["…"] }`. No secret.
+
+### `typed-login-not-saved`, a typed login was not kept
+
+Emitted when a login typed at a session's prompt worked but was not kept
+where the prompt said: the host no longer names that login or item
+(`code: "target-changed"`, message "The login changed since the prompt
+opened; nothing was saved."), or the password manager refused the update
+(its provider code and sentence). Sent to every window; the payload names
+the session, and a window shows it only for its own:
+`{ "sessionId": "…", "hostId": "…", "code": "…", "message": "…" }`.
+No password, and the typed one is already wiped.
+
+### `secret-providers-changed`, a provider was unlocked or locked
+
+Emitted to every window after `unlock_secret_provider` or
+`lock_secret_provider` succeeds, so each window re-reads `secret_providers`
+rather than showing the state it last saw. Payload: `{ "provider": "bitwarden" }`.
 
 ### `session://event`, per-session control (JSON)
 

@@ -121,6 +121,10 @@ pub fn run() {
             // The interface language, read before the menus below are built
             // so they come up in it.
             commands::i18n::load(&app.state::<AppState>());
+            // Password managers a host can take its sign in from. Built
+            // here, started lazily: nothing runs until somebody opens the
+            // list or connects a host that is linked to one.
+            app.manage(commands::providers::Providers::new());
             // Boundary's lasting helper identity, and saving computers that
             // pair this helper, so they appear in the Library to reopen.
             commands::boundary::install(app.handle(), &boundary_dir);
@@ -279,6 +283,21 @@ pub fn run() {
             commands::credentials::credential_backend,
             commands::credentials::unlock_credentials,
             commands::credentials::credential_status,
+            // password managers
+            commands::providers::secret_providers,
+            commands::providers::unlock_secret_provider,
+            commands::providers::lock_secret_provider,
+            commands::providers::search_secret_provider,
+            // sign in (one save for a host's login, and moves between
+            // DeskVNC and a password manager)
+            commands::signin::save_host_sign_in,
+            commands::signin::describe_vault_item,
+            commands::signin::vault_destinations,
+            commands::signin::move_login_to_vault,
+            commands::signin::copy_login_from_vault,
+            commands::signin::share_host_login,
+            commands::signin::assign_sign_in,
+            commands::signin::sign_in_target,
             // discovery
             commands::discovery::start_discovery,
             commands::discovery::stop_discovery,

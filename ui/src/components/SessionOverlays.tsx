@@ -10,8 +10,15 @@
  * supplies.
  */
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { emit } from "@tauri-apps/api/event";
 import { authMethodLabel } from "../hooks/useSession";
-import { diagnose, isAuthFailure, opensSecuritySettings } from "../lib/diagnose";
+import {
+  diagnose,
+  isAuthFailure,
+  isProviderLinkFailure,
+  opensSecuritySettings,
+} from "../lib/diagnose";
+import { EDIT_HOST_EVENT, type EditHostRequest } from "../lib/editHost";
 import type { SessionState } from "../lib/types";
 
 // -------------------------------------------------------- connecting overlay
@@ -161,11 +168,17 @@ export function DisconnectedOverlay({
   const text = typeof reason === "string" ? reason : "";
   const authFailure = isAuthFailure(text);
   const securityFix = opensSecuritySettings(text);
+  const providerLink = isProviderLinkFailure(text);
   // A rejected password is ALWAYS retryable from the user's side, whatever the
   // core said: `can_retry: false` means "do not reconnect automatically", not
   // "there is nothing this person can do". Offering only a Close button after
   // three wrong attempts is the dead end the report was about.
-  const retryable = canRetry || authFailure;
+  //
+  // The same goes for a password manager item that could not be read: the
+  // message says to put that right "then reconnect", so there has to be
+  // something to press. That reconnect does not ask for a password
+  // (`authFailure` is false for it).
+  const retryable = canRetry || authFailure || providerLink;
 
   return (
     <div className="fade-in absolute inset-0 z-30 flex items-center justify-center bg-scrim">
@@ -226,6 +239,30 @@ export function DisconnectedOverlay({
           <button type="button" className="btn-secondary" onClick={onClose}>
             Close
           </button>
+          {/*
+            A vault item that could not be read: choose another login, or
+            type a password for this one connect. The editor lives in the
+            library window, which this session may not be in, so the request
+            is broadcast as the security button's is. An ad-hoc session has
+            no profile to edit, so it gets only the typed password.
+          */}
+          {providerLink && profileId ? (
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => {
+                const ask: EditHostRequest = { hostId: profileId, section: "sign-in" };
+                void emit(EDIT_HOST_EVENT, ask).catch(() => {});
+              }}
+            >
+              Edit sign-in
+            </button>
+          ) : null}
+          {providerLink ? (
+            <button type="button" className="btn-secondary" onClick={() => onReconnect({ reprompt: true })}>
+              Type the password this time
+            </button>
+          ) : null}
           {retryable ? (
             <button
               type="button"

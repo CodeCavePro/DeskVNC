@@ -318,9 +318,30 @@ pub async fn ensure(
             // DES truncation is a VNC Authentication property (PRD/10 §3.4).
             // NTLMv2 hashes the whole password.
             truncates_password: false,
-            username_hint: creds.username.clone().filter(|u| !u.trim().is_empty()),
+            username_hint: qualified_hint(creds),
         };
         *creds = raise(request, creds, events, prompt.reborrow()).await?;
+    }
+}
+
+/// The user name the prompt opens with, with a stored domain folded in as
+/// `DOMAIN\user`. A bare `alice` would make the dialog describe a local
+/// account while the logon really goes to the stored domain, and the save
+/// that follows a successful answer would write the bare name and drop the
+/// domain. A name that already says where it signs in (`CORP\alice` or a UPN)
+/// is shown as it is.
+fn qualified_hint(creds: &Credentials) -> Option<String> {
+    let user = creds.username.as_deref().filter(|u| !u.trim().is_empty())?;
+    match creds
+        .domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        Some(domain) if !user.contains('\\') && !user.contains('@') => {
+            Some(format!("{domain}\\{user}"))
+        }
+        _ => Some(user.to_owned()),
     }
 }
 
@@ -507,7 +528,11 @@ mod tests {
                     assert_eq!(request.error, None, "there was no previous attempt");
                     assert_eq!(request.kind, CredentialKind::UsernameAndPassword);
                     assert!(!request.truncates_password);
-                    assert_eq!(request.username_hint.as_deref(), Some("alice"));
+                    assert_eq!(
+                        request.username_hint.as_deref(),
+                        Some("CORP\\alice"),
+                        "the stored domain is shown, so a save keeps it"
+                    );
                     tx.send(ClientCommand::ProvideCredentials {
                         username: Some("alice".into()),
                         password: "secret".into(),
@@ -784,5 +809,28 @@ mod tests {
         .await
         .expect("answered after the noise");
         assert_eq!(creds.password.as_deref(), Some("pw"));
+    }
+
+    #[test]
+    fn the_hint_keeps_a_name_that_already_says_where_it_signs_in() {
+        let with = |user: &str, domain: Option<&str>| Credentials {
+            username: Some(user.into()),
+            password: None,
+            domain: domain.map(Into::into),
+        };
+        assert_eq!(
+            qualified_hint(&with("OTHER\\bob", Some("CORP"))).as_deref(),
+            Some("OTHER\\bob")
+        );
+        assert_eq!(
+            qualified_hint(&with("bob@corp.example", Some("CORP"))).as_deref(),
+            Some("bob@corp.example")
+        );
+        assert_eq!(qualified_hint(&with("bob", None)).as_deref(), Some("bob"));
+        assert_eq!(
+            qualified_hint(&with("bob", Some("  "))).as_deref(),
+            Some("bob")
+        );
+        assert_eq!(qualified_hint(&with("  ", Some("CORP"))), None);
     }
 }

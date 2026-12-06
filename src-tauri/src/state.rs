@@ -73,6 +73,13 @@ pub struct AppState {
     /// file descriptor, which is what makes "off" cost nothing (`AGENT_BRIEF`
     /// D2, `00 R40`).
     pub agent: Arc<AgentPlane>,
+    /// Held by every command in `commands::signin` that writes, and by the
+    /// prompt's save after a connect (taken with `blocking_lock` on its
+    /// blocking thread), so two windows, or a window and a connect, cannot
+    /// interleave a password manager write with a find-or-create of the same
+    /// item. One lock for the whole app: these writes are rare and short next
+    /// to the vault calls they guard.
+    pub sign_in_writes: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// A session window that exists but has not registered a session yet.
@@ -153,7 +160,9 @@ pub const OPENING_GRACE: std::time::Duration = std::time::Duration::from_secs(15
 /// for VNC, which follows a security result of OK, otherwise `Connected`),
 /// and is dropped
 /// without a write on cancel, failure or disconnect. `Debug` is hand-written
-/// so the secret can never leak into a log line or a crash report.
+/// so the secret can never leak into a log line or a crash report, and `Drop`
+/// wipes the password, so a save that was dropped unwritten does not leave it
+/// in freed memory either.
 #[derive(Clone)]
 pub struct PendingCredentialSave {
     /// Which protocol proved this credential, so the merge knows which
@@ -164,6 +173,32 @@ pub struct PendingCredentialSave {
     /// local account or a UPN in `username`.
     pub domain: Option<String>,
     pub password: String,
+    /// Where the prompt said to keep it.
+    pub target: SaveTypedLogin,
+    /// The saved credential the host named when the answer arrived, read
+    /// from the store in Rust rather than sent by the webview. A
+    /// `Credential` or `Vault` save writes only while the host still names
+    /// it, so a host re-pointed in another window meanwhile is never written
+    /// through the old link.
+    pub credential_id: Option<String>,
+    /// For `Vault`: the item that credential named at the same moment, for
+    /// the same reason.
+    pub vault_item_id: Option<String>,
+}
+
+/// Where a password typed at the prompt is kept once the server accepts it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SaveTypedLogin {
+    /// Nowhere: used for this connect only.
+    #[default]
+    None,
+    /// The host's own login.
+    Host,
+    /// The shared DeskVNC login the host names, for every host using it.
+    Credential,
+    /// The password manager item the host's login is kept in.
+    Vault,
 }
 
 impl std::fmt::Debug for PendingCredentialSave {
@@ -177,8 +212,56 @@ impl std::fmt::Debug for PendingCredentialSave {
             // secret; the password below is the secret.
             .field("domain", &self.domain)
             .field("password", &"***")
+            .field("target", &self.target)
+            .field("credential_id", &self.credential_id)
+            .field("vault_item_id", &self.vault_item_id)
             .finish()
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Counts [`PendingCredentialSave`] drops that wiped a password on this
+    /// thread. Freed memory cannot be read from safe Rust, so the test holds
+    /// the structural claim instead: every drop goes through the wipe.
+    pub(crate) static PENDING_WIPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Drop for PendingCredentialSave {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        PENDING_WIPES.with(|n| n.set(n.get() + 1));
+        wipe(&mut self.password);
+    }
+}
+
+/// A user name with a separate logon domain folded into it, `CORP\alice`:
+/// the one shape a user name is saved in now. A name that already names a
+/// domain (`CORP\alice`, `alice@corp.example`) is left alone, and so is an
+/// empty one. Folding is lossless, which is why it is safe to do whenever a
+/// legacy domain is read.
+pub(crate) fn join_domain(user: Option<&str>, domain: Option<&str>) -> Option<String> {
+    let user = user.filter(|u| !u.trim().is_empty())?;
+    match domain.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(domain) if !user.contains('\\') && !user.contains('@') => {
+            Some(format!("{domain}\\{user}"))
+        }
+        _ => Some(user.to_string()),
+    }
+}
+
+/// Overwrite a password's bytes, then empty it.
+///
+/// Done through `CredentialField::clear`, the store's own wipe, rather than
+/// a dependency of this crate's: the shell does not link `zeroize` itself,
+/// and one wipe in one place is the one that is reviewed. The same limit as
+/// the store's applies: a buffer the string outgrew earlier is not reached.
+pub(crate) fn wipe(password: &mut String) {
+    let mut holder = vnc_store::StoredCredentials {
+        secret: Some(std::mem::take(password)),
+        ..Default::default()
+    };
+    vnc_store::CredentialField::Secret.clear(&mut holder);
 }
 
 impl PendingCredentialSave {
@@ -196,9 +279,13 @@ impl PendingCredentialSave {
     ) -> vnc_store::StoredCredentials {
         let mut creds = existing.unwrap_or_default();
         match self.protocol {
+            // One box: the domain goes into the user name (`CORP\alice`)
+            // and the separate domain is emptied in the same write, so a
+            // domain saved by an older build cannot pair up with a name it
+            // was never typed with.
             ProtocolKind::Rdp => creds.set_rdp_identity(
-                self.username.as_deref(),
-                self.domain.as_deref(),
+                join_domain(self.username.as_deref(), self.domain.as_deref()).as_deref(),
+                None,
                 &self.password,
             ),
             // `ProtocolKind` is `#[non_exhaustive]`, and VNC is the shape
@@ -215,7 +302,7 @@ impl PendingCredentialSave {
 pub struct UsedCredential {
     /// What was typed. `Debug` on this type never prints the password.
     pub credential: PendingCredentialSave,
-    /// "Remember" was ticked when it was typed.
+    /// The prompt said to keep it somewhere (`target` is not `None`).
     pub remember: bool,
     /// The server accepted it. Nothing unproven is ever written.
     pub proven: bool,
@@ -735,6 +822,7 @@ impl AppState {
             opening_windows: Arc::new(Mutex::new(HashMap::new())),
             protocols: Arc::new(ProtocolRegistry::new(host_keys)),
             agent: Arc::new(AgentPlane::default()),
+            sign_in_writes: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -1286,8 +1374,23 @@ mod tests {
         );
     }
 
+    /// A pending save with nothing in it, for a test to fill in.
+    fn typed() -> PendingCredentialSave {
+        PendingCredentialSave {
+            protocol: ProtocolKind::Vnc,
+            username: None,
+            domain: None,
+            password: String::new(),
+            target: SaveTypedLogin::Host,
+            credential_id: None,
+            vault_item_id: None,
+        }
+    }
+
     /// An RDP save fills the three `rdp_*` fields and leaves everything else
-    /// alone. The SSH passphrase is the one that used to be lost.
+    /// alone. The SSH passphrase is the one that used to be lost. The domain
+    /// goes into the user name and the separate one is emptied, the one
+    /// shape a user name is saved in now.
     #[test]
     fn an_rdp_save_leaves_the_other_secrets_alone() {
         let mut existing = vnc_store::StoredCredentials::default();
@@ -1299,11 +1402,14 @@ mod tests {
             username: Some("alice".into()),
             domain: Some("CORP".into()),
             password: "rdp-pass".into(),
+            target: SaveTypedLogin::Host,
+            credential_id: None,
+            vault_item_id: None,
         }
         .merge_into(Some(existing));
 
-        assert_eq!(merged.rdp_user.as_deref(), Some("alice"));
-        assert_eq!(merged.rdp_domain.as_deref(), Some("CORP"));
+        assert_eq!(merged.rdp_user.as_deref(), Some("CORP\\alice"));
+        assert_eq!(merged.rdp_domain, None);
         assert_eq!(merged.rdp_password.as_deref(), Some("rdp-pass"));
         assert_eq!(merged.vnc_password.as_deref(), Some("vnc-pass"));
         assert_eq!(merged.ssh_passphrase.as_deref(), Some("ssh-pass"));
@@ -1318,6 +1424,9 @@ mod tests {
             username: Some("bob".into()),
             domain: None,
             password: "pw".into(),
+            target: SaveTypedLogin::Host,
+            credential_id: None,
+            vault_item_id: None,
         }
         .merge_into(None);
         assert_eq!(named.vencrypt_user.as_deref(), Some("bob"));
@@ -1329,6 +1438,9 @@ mod tests {
             username: None,
             domain: None,
             password: "pw".into(),
+            target: SaveTypedLogin::Host,
+            credential_id: None,
+            vault_item_id: None,
         }
         .merge_into(None);
         assert_eq!(anonymous.vnc_password.as_deref(), Some("pw"));
@@ -1346,10 +1458,52 @@ mod tests {
                 username: Some("alice".into()),
                 domain: Some("CORP".into()),
                 password: "hunter2".into(),
+                target: SaveTypedLogin::Host,
+                credential_id: None,
+                vault_item_id: None,
             }
         );
         assert!(text.contains("CORP"), "{text}");
         assert!(!text.contains("hunter2"), "{text}");
+    }
+
+    /// A typed password does not outlive its pending save: every drop goes
+    /// through the wipe, a clone's included.
+    #[test]
+    fn pending_credential_save_zeroizes_on_drop() {
+        let before = PENDING_WIPES.with(std::cell::Cell::get);
+        let mut save = typed();
+        save.password = "S3cret-typed".into();
+        let copy = save.clone();
+        drop(save);
+        drop(copy);
+        assert_eq!(PENDING_WIPES.with(std::cell::Cell::get) - before, 2);
+
+        let mut password = String::from("S3cret-typed");
+        wipe(&mut password);
+        assert!(password.is_empty());
+    }
+
+    #[test]
+    fn a_domain_is_folded_once_and_only_into_a_bare_name() {
+        assert_eq!(
+            join_domain(Some("alice"), Some("CORP")).as_deref(),
+            Some("CORP\\alice")
+        );
+        assert_eq!(
+            join_domain(Some("OTHER\\alice"), Some("CORP")).as_deref(),
+            Some("OTHER\\alice")
+        );
+        assert_eq!(
+            join_domain(Some("alice@corp.example"), Some("CORP")).as_deref(),
+            Some("alice@corp.example")
+        );
+        assert_eq!(
+            join_domain(Some("alice"), Some(" ")).as_deref(),
+            Some("alice")
+        );
+        assert_eq!(join_domain(Some(""), Some("CORP")), None);
+        assert_eq!(join_domain(None, Some("CORP")), None);
     }
 
     fn pending(id: &str, key: MachineKey, age: std::time::Duration) -> (String, PendingWindow) {

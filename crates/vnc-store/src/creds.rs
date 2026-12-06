@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use parking_lot::Mutex;
+use remote_core::ProtocolKind;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{Error, Result, StoredCredentials};
@@ -84,6 +85,11 @@ struct Inner {
     /// until the person unlocks it so the password they asked us to remember
     /// is written then instead of being lost. Wiped by [`CredentialStore::lock`].
     parked: HashMap<String, StoredCredentials>,
+    /// Fields a [`CredentialStore::write_fields`] refused while locked asked
+    /// to empty, by account. `parked` cannot say "empty this", because a None
+    /// there means "keep what the file holds". Applied after `parked` on
+    /// unlock and wiped with it by [`CredentialStore::lock`].
+    parked_clears: HashMap<String, Vec<CredentialField>>,
     /// Session cache for keychain-backed credentials, so repeated loads do
     /// not hit the keychain.
     cache: HashMap<String, StoredCredentials>,
@@ -119,6 +125,7 @@ impl CredentialStore {
                 backend: Backend::Unknown,
                 vault: None,
                 parked: HashMap::new(),
+                parked_clears: HashMap::new(),
                 cache: HashMap::new(),
                 kdf: (DEFAULT_M_COST, DEFAULT_T_COST, DEFAULT_P_COST),
             }),
@@ -190,6 +197,9 @@ impl CredentialStore {
         }
         let mut inner = self.inner.lock();
         self.resolve_backend(&mut inner);
+        // A clear parked earlier is older than this save, so it must not
+        // empty a field this save fills when the store is unlocked.
+        cancel_parked_clears(&mut inner.parked_clears, host_id, creds);
         if inner.backend == Backend::Keychain {
             match keychain_set(host_id, &json) {
                 Ok(()) => {
@@ -275,6 +285,93 @@ impl CredentialStore {
         Ok(())
     }
 
+    /// Loads `account`, lays `write.set` over it, empties the fields in
+    /// `write.clear` that `set` does not fill, and saves the result. An entry
+    /// left blank is deleted, not saved empty.
+    ///
+    /// While the encrypted file is locked the write is parked like a
+    /// [`CredentialStore::save`] (the set merged over anything parked before,
+    /// the listener told) and the clears are parked beside it, to be applied
+    /// after it on unlock. Returns [`Error::Locked`] then, because nothing is
+    /// on disk yet.
+    pub fn write_fields(&self, account: &str, write: &CredentialWrite) -> Result<()> {
+        let mut inner = self.inner.lock();
+        self.resolve_backend(&mut inner);
+        if inner.backend == Backend::File && inner.vault.is_none() {
+            return self.park_write(inner, account, write);
+        }
+        drop(inner);
+        let mut entry = match self.load(account) {
+            Ok(entry) => overlay(entry, &write.set),
+            // Locked between the check above and the load: park it, as the
+            // locked branch above would have.
+            Err(Error::Locked) => {
+                let inner = self.inner.lock();
+                return self.park_write(inner, account, write);
+            }
+            Err(e) => return Err(e),
+        };
+        for field in &write.clear {
+            if field.value(&write.set).is_none() {
+                field.clear(&mut entry);
+            }
+        }
+        let result = if entry.is_blank() {
+            self.delete(account)
+        } else {
+            self.save(account, &entry)
+        };
+        entry.zeroize();
+        result
+    }
+
+    /// The locked half of [`CredentialStore::write_fields`].
+    fn park_write(
+        &self,
+        mut inner: parking_lot::MutexGuard<'_, Inner>,
+        account: &str,
+        write: &CredentialWrite,
+    ) -> Result<()> {
+        let mut merged = overlay(inner.parked.remove(account), &write.set);
+        let size = serde_json::to_string(&merged).map(|j| Zeroizing::new(j).len());
+        let size = match size {
+            Ok(size) => size,
+            Err(e) => {
+                merged.zeroize();
+                return Err(e.into());
+            }
+        };
+        if size > MAX_CREDENTIAL_BLOB {
+            merged.zeroize();
+            return Err(Error::CredentialTooLarge {
+                size,
+                limit: MAX_CREDENTIAL_BLOB,
+            });
+        }
+        cancel_parked_clears(&mut inner.parked_clears, account, &write.set);
+        let mut clears = inner.parked_clears.remove(account).unwrap_or_default();
+        for field in &write.clear {
+            if field.value(&write.set).is_some() {
+                continue;
+            }
+            // Also empties a value an earlier parked save put there: this
+            // clear is newer than it.
+            field.clear(&mut merged);
+            if !clears.contains(field) {
+                clears.push(*field);
+            }
+        }
+        if !clears.is_empty() {
+            inner.parked_clears.insert(account.to_string(), clears);
+        }
+        inner.parked.insert(account.to_string(), merged);
+        drop(inner);
+        if let Some(listener) = self.on_locked_save.lock().as_ref() {
+            listener(account);
+        }
+        Err(Error::Locked)
+    }
+
     /// Unlocks the encrypted-file fallback with the master password.
     /// No-op when the OS keychain is in use. Creates the credential file on
     /// first unlock; on later unlocks a wrong password fails with
@@ -315,12 +412,35 @@ impl CredentialStore {
         let mut vault = vault;
         // Parked saves go in field by field over what the file already holds,
         // the same merge their callers would have done had the store been open.
+        // Parked clears go after the parked set, as `write_fields` applies
+        // them when the store is open, and an entry they leave blank is
+        // removed rather than kept empty.
         let parked: Vec<(String, StoredCredentials)> = inner.parked.drain().collect();
+        let mut clears = std::mem::take(&mut inner.parked_clears);
         let mut written = Vec::with_capacity(parked.len());
-        for (host_id, creds) in parked {
-            let merged = overlay(vault.entries.remove(&host_id), &creds);
-            vault.entries.insert(host_id.clone(), merged);
+        for (host_id, mut creds) in parked {
+            let mut merged = overlay(vault.entries.remove(&host_id), &creds);
+            creds.zeroize();
+            for field in clears.remove(&host_id).unwrap_or_default() {
+                field.clear(&mut merged);
+            }
+            if !merged.is_blank() {
+                vault.entries.insert(host_id.clone(), merged);
+            }
             written.push(host_id);
+        }
+        // `write_fields` always parks a set beside its clears, so this is
+        // empty; a clear with nothing beside it would still be a clear.
+        for (host_id, fields) in clears {
+            if let Some(mut entry) = vault.entries.remove(&host_id) {
+                for field in fields {
+                    field.clear(&mut entry);
+                }
+                if !entry.is_blank() {
+                    vault.entries.insert(host_id.clone(), entry);
+                }
+                written.push(host_id);
+            }
         }
         self.write_vault(&vault)?;
         inner.vault = Some(vault);
@@ -345,6 +465,7 @@ impl CredentialStore {
             creds.zeroize();
         }
         inner.parked.clear();
+        inner.parked_clears.clear();
         // The keychain cache is the same kind of plaintext and is wiped for
         // the same reason. It is empty on the file backend, so this costs
         // nothing there.
@@ -426,24 +547,144 @@ impl CredentialStore {
 
 /// `top` written over `base` field by field: a field `top` leaves empty keeps
 /// what `base` holds.
-fn overlay(base: Option<StoredCredentials>, top: &StoredCredentials) -> StoredCredentials {
+pub fn overlay(base: Option<StoredCredentials>, top: &StoredCredentials) -> StoredCredentials {
     let mut out = base.unwrap_or_default();
     let pick = |dst: &mut Option<String>, src: &Option<String>| {
-        if src.is_some() {
-            *dst = src.clone();
+        if let Some(value) = src {
+            if let Some(old) = dst.as_mut() {
+                old.zeroize();
+            }
+            *dst = Some(value.clone());
         }
     };
-    pick(&mut out.vnc_password, &top.vnc_password);
-    pick(&mut out.vencrypt_user, &top.vencrypt_user);
-    pick(&mut out.vencrypt_pass, &top.vencrypt_pass);
-    pick(&mut out.ssh_passphrase, &top.ssh_passphrase);
-    pick(&mut out.rdp_user, &top.rdp_user);
-    pick(&mut out.rdp_domain, &top.rdp_domain);
-    pick(&mut out.rdp_password, &top.rdp_password);
-    pick(&mut out.ssh_user, &top.ssh_user);
-    pick(&mut out.ssh_password, &top.ssh_password);
-    pick(&mut out.rdg_password, &top.rdg_password);
+    // No `..`: `secret` was once left out here, so a shared login's password
+    // saved while the file was locked was gone after the unlock. A field
+    // added later now fails to compile until it is picked.
+    let StoredCredentials {
+        vnc_password,
+        vencrypt_user,
+        vencrypt_pass,
+        ssh_passphrase,
+        rdp_user,
+        rdp_domain,
+        rdp_password,
+        ssh_user,
+        ssh_password,
+        rdg_password,
+        secret,
+    } = top;
+    pick(&mut out.secret, secret);
+    pick(&mut out.vnc_password, vnc_password);
+    pick(&mut out.vencrypt_user, vencrypt_user);
+    pick(&mut out.vencrypt_pass, vencrypt_pass);
+    pick(&mut out.ssh_passphrase, ssh_passphrase);
+    pick(&mut out.rdp_user, rdp_user);
+    pick(&mut out.rdp_domain, rdp_domain);
+    pick(&mut out.rdp_password, rdp_password);
+    pick(&mut out.ssh_user, ssh_user);
+    pick(&mut out.ssh_password, ssh_password);
+    pick(&mut out.rdg_password, rdg_password);
     out
+}
+
+/// One field of a stored credential blob, so a write can say "empty this"
+/// rather than "keep it", which is what a None means to [`overlay`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CredentialField {
+    VncPassword,
+    VencryptUser,
+    VencryptPass,
+    SshPassphrase,
+    RdpUser,
+    RdpDomain,
+    RdpPassword,
+    SshUser,
+    SshPassword,
+    RdgPassword,
+    Secret,
+}
+
+impl CredentialField {
+    fn slot(self, c: &mut StoredCredentials) -> &mut Option<String> {
+        match self {
+            Self::VncPassword => &mut c.vnc_password,
+            Self::VencryptUser => &mut c.vencrypt_user,
+            Self::VencryptPass => &mut c.vencrypt_pass,
+            Self::SshPassphrase => &mut c.ssh_passphrase,
+            Self::RdpUser => &mut c.rdp_user,
+            Self::RdpDomain => &mut c.rdp_domain,
+            Self::RdpPassword => &mut c.rdp_password,
+            Self::SshUser => &mut c.ssh_user,
+            Self::SshPassword => &mut c.ssh_password,
+            Self::RdgPassword => &mut c.rdg_password,
+            Self::Secret => &mut c.secret,
+        }
+    }
+
+    /// The field's value in `c`.
+    pub fn value(self, c: &StoredCredentials) -> Option<&str> {
+        match self {
+            Self::VncPassword => c.vnc_password.as_deref(),
+            Self::VencryptUser => c.vencrypt_user.as_deref(),
+            Self::VencryptPass => c.vencrypt_pass.as_deref(),
+            Self::SshPassphrase => c.ssh_passphrase.as_deref(),
+            Self::RdpUser => c.rdp_user.as_deref(),
+            Self::RdpDomain => c.rdp_domain.as_deref(),
+            Self::RdpPassword => c.rdp_password.as_deref(),
+            Self::SshUser => c.ssh_user.as_deref(),
+            Self::SshPassword => c.ssh_password.as_deref(),
+            Self::RdgPassword => c.rdg_password.as_deref(),
+            Self::Secret => c.secret.as_deref(),
+        }
+    }
+
+    /// Wipe the old value, then set None.
+    pub fn clear(self, c: &mut StoredCredentials) {
+        let slot = self.slot(c);
+        if let Some(old) = slot.as_mut() {
+            old.zeroize();
+        }
+        *slot = None;
+    }
+
+    /// The fields a host's own sign in uses for `protocol`. Never the RD
+    /// Gateway password, and `SshPassphrase` only for SSH: on an RDP or VNC
+    /// host it unlocks the SSH tunnel's key, which is not the sign in.
+    pub fn sign_in_fields(protocol: ProtocolKind) -> &'static [CredentialField] {
+        match protocol {
+            ProtocolKind::Rdp => &[Self::RdpUser, Self::RdpDomain, Self::RdpPassword],
+            ProtocolKind::Ssh => &[Self::SshUser, Self::SshPassword, Self::SshPassphrase],
+            _ => &[Self::VncPassword, Self::VencryptUser, Self::VencryptPass],
+        }
+    }
+}
+
+/// A write that can set and clear. A field both set and listed in `clear` is
+/// set.
+///
+/// No `Drop` of its own, so it can be built with `..Default::default()`:
+/// `set` carries passwords on their way to the store, and the caller wipes it
+/// with [`StoredCredentials::zeroize`] once the write is done, as it would a
+/// blob passed to [`CredentialStore::save`].
+#[derive(Default)]
+pub struct CredentialWrite {
+    pub set: StoredCredentials,
+    pub clear: Vec<CredentialField>,
+}
+
+/// Drops from `account`'s parked clears every field `set` fills, so a newer
+/// write is not undone on unlock by an older clear.
+fn cancel_parked_clears(
+    parked_clears: &mut HashMap<String, Vec<CredentialField>>,
+    account: &str,
+    set: &StoredCredentials,
+) {
+    if let Some(fields) = parked_clears.get_mut(account) {
+        fields.retain(|f| f.value(set).is_none());
+        if fields.is_empty() {
+            parked_clears.remove(account);
+        }
+    }
 }
 
 /// Parses + decrypts a credential file with the given master password.
@@ -717,6 +958,226 @@ mod tests {
         let got = store.load("h").unwrap().unwrap();
         assert_eq!(got.ssh_passphrase.as_deref(), Some("kept"));
         assert_eq!(got.vnc_password.as_deref(), Some("new"));
+    }
+
+    fn rdp_login(user: &str, domain: Option<&str>, password: &str) -> StoredCredentials {
+        StoredCredentials {
+            rdp_user: Some(user.into()),
+            rdp_domain: domain.map(str::to_string),
+            rdp_password: Some(password.into()),
+            ..Default::default()
+        }
+    }
+
+    /// Folding `CORP\alice` into the user name must empty the domain for
+    /// real; a plain `save` through `overlay` would keep the old one.
+    #[test]
+    fn write_fields_clears_rdp_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store(dir.path());
+        store.unlock("pw").unwrap();
+        store
+            .save("h", &rdp_login("alice", Some("CORP"), "pw-1"))
+            .unwrap();
+        let write = CredentialWrite {
+            set: StoredCredentials {
+                rdp_user: Some("CORP\\alice".into()),
+                ..Default::default()
+            },
+            clear: vec![CredentialField::RdpDomain],
+        };
+        store.write_fields("h", &write).unwrap();
+        let got = store.load("h").unwrap().unwrap();
+        assert_eq!(got.rdp_user.as_deref(), Some("CORP\\alice"));
+        assert_eq!(got.rdp_domain, None);
+        assert_eq!(
+            got.rdp_password.as_deref(),
+            Some("pw-1"),
+            "not listed, kept"
+        );
+    }
+
+    #[test]
+    fn write_fields_set_wins_over_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store(dir.path());
+        store.unlock("pw").unwrap();
+        store.save("h", &rdp_login("alice", None, "old")).unwrap();
+        let write = CredentialWrite {
+            set: StoredCredentials {
+                rdp_password: Some("new".into()),
+                ..Default::default()
+            },
+            clear: vec![CredentialField::RdpPassword, CredentialField::RdpUser],
+        };
+        store.write_fields("h", &write).unwrap();
+        let got = store.load("h").unwrap().unwrap();
+        assert_eq!(got.rdp_password.as_deref(), Some("new"));
+        assert_eq!(got.rdp_user, None);
+    }
+
+    #[test]
+    fn write_fields_deletes_a_blank_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store(dir.path());
+        store.unlock("pw").unwrap();
+        store
+            .save("h", &rdp_login("alice", Some("CORP"), "pw"))
+            .unwrap();
+        let write = CredentialWrite {
+            clear: CredentialField::sign_in_fields(ProtocolKind::Rdp).to_vec(),
+            ..Default::default()
+        };
+        store.write_fields("h", &write).unwrap();
+        assert!(
+            store.load("h").unwrap().is_none(),
+            "deleted, not saved empty"
+        );
+        // Clearing what is not there writes nothing and is not an error.
+        store.write_fields("absent", &write).unwrap();
+        assert!(store.load("absent").unwrap().is_none());
+    }
+
+    #[test]
+    fn parked_clears_apply_on_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store(dir.path());
+        store.unlock("pw").unwrap();
+        store
+            .save("h", &rdp_login("alice", Some("CORP"), "pw-1"))
+            .unwrap();
+        store.lock();
+        let write = CredentialWrite {
+            set: StoredCredentials {
+                rdp_user: Some("CORP\\alice".into()),
+                ..Default::default()
+            },
+            clear: vec![CredentialField::RdpDomain, CredentialField::RdpUser],
+        };
+        assert!(matches!(
+            store.write_fields("h", &write),
+            Err(Error::Locked)
+        ));
+        assert_eq!(store.parked_saves(), 1);
+        assert_eq!(store.unlock_writing_parked("pw").unwrap(), vec!["h"]);
+        let got = store.load("h").unwrap().unwrap();
+        assert_eq!(got.rdp_user.as_deref(), Some("CORP\\alice"), "set wins");
+        assert_eq!(got.rdp_domain, None, "cleared on unlock");
+        assert_eq!(got.rdp_password.as_deref(), Some("pw-1"));
+    }
+
+    #[test]
+    fn a_later_save_cancels_a_parked_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store(dir.path());
+        store.unlock("pw").unwrap();
+        store
+            .save("h", &rdp_login("alice", Some("CORP"), "pw-1"))
+            .unwrap();
+        store.lock();
+        let write = CredentialWrite {
+            clear: vec![CredentialField::RdpDomain],
+            ..Default::default()
+        };
+        assert!(matches!(
+            store.write_fields("h", &write),
+            Err(Error::Locked)
+        ));
+        let later = StoredCredentials {
+            rdp_domain: Some("NEWDOM".into()),
+            ..Default::default()
+        };
+        assert!(matches!(store.save("h", &later), Err(Error::Locked)));
+        store.unlock("pw").unwrap();
+        let got = store.load("h").unwrap().unwrap();
+        assert_eq!(got.rdp_domain.as_deref(), Some("NEWDOM"));
+    }
+
+    #[test]
+    fn lock_wipes_parked_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store(dir.path());
+        store.unlock("pw").unwrap();
+        store
+            .save("h", &rdp_login("alice", Some("CORP"), "pw-1"))
+            .unwrap();
+        store.lock();
+        let write = CredentialWrite {
+            clear: vec![CredentialField::RdpDomain],
+            ..Default::default()
+        };
+        assert!(matches!(
+            store.write_fields("h", &write),
+            Err(Error::Locked)
+        ));
+        store.lock();
+        assert_eq!(store.parked_saves(), 0);
+        store.unlock("pw").unwrap();
+        let got = store.load("h").unwrap().unwrap();
+        assert_eq!(got.rdp_domain.as_deref(), Some("CORP"), "nothing applied");
+    }
+
+    /// The overlay fix: a shared login's secret saved while the file is
+    /// locked used to be dropped by `overlay` on its way in and out of
+    /// `parked`.
+    #[test]
+    fn parked_credential_secret_survives_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store(dir.path());
+        let shared = StoredCredentials {
+            secret: Some("shared-secret".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            store.save("credential:c1", &shared),
+            Err(Error::Locked)
+        ));
+        store.unlock("pw").unwrap();
+        let got = store.load("credential:c1").unwrap().unwrap();
+        assert_eq!(got.secret.as_deref(), Some("shared-secret"));
+    }
+
+    #[test]
+    fn clear_secret_while_locked_clears_after_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store(dir.path());
+        store.unlock("pw").unwrap();
+        let shared = StoredCredentials {
+            secret: Some("shared-secret".into()),
+            ..Default::default()
+        };
+        store.save("credential:c1", &shared).unwrap();
+        store.lock();
+        let write = CredentialWrite {
+            clear: vec![CredentialField::Secret],
+            ..Default::default()
+        };
+        assert!(matches!(
+            store.write_fields("credential:c1", &write),
+            Err(Error::Locked)
+        ));
+        store.unlock("pw").unwrap();
+        assert!(
+            store.load("credential:c1").unwrap().is_none(),
+            "left blank, so deleted"
+        );
+    }
+
+    #[test]
+    fn is_blank_counts_secret() {
+        assert!(StoredCredentials::default().is_blank());
+        let shared = StoredCredentials {
+            secret: Some("s".into()),
+            ..Default::default()
+        };
+        assert!(!shared.is_blank());
+        let mut tunnel = StoredCredentials {
+            ssh_passphrase: Some("p".into()),
+            ..Default::default()
+        };
+        assert!(!tunnel.is_blank());
+        CredentialField::SshPassphrase.clear(&mut tunnel);
+        assert!(tunnel.is_blank());
     }
 
     #[test]

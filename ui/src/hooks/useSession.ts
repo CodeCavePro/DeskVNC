@@ -39,6 +39,7 @@ import type {
   ProtocolKind,
   QualityPreset,
   RemoteScreen,
+  SaveTypedLogin,
   SessionConnectOutcome,
   SessionEventPayload,
   SessionState,
@@ -155,6 +156,12 @@ export interface SessionApi {
   /** Handshake is parked waiting for a password (PRD/10 §3.4). */
   credentialRequest: CredentialRequest | null;
   /**
+   * The id the shell knows this session by, once there is one. The prompt
+   * asks `sign_in_target` with it, so its save choices can name the login,
+   * and the window filters `typed-login-not-saved` by it.
+   */
+  sessionId: string | null;
+  /**
    * A Mac with someone else at its screen: the choice to make, or the wait
    * for that person to accept. `null` otherwise and for every other server.
    */
@@ -217,14 +224,16 @@ export interface SessionApi {
   /**
    * Answer the credentials prompt. `username` is null for password-only
    * methods, `domain` for everything except an RDP logon that has one; `save`
-   * asks the shell to remember it *if* the server accepts it. The password
-   * goes JS → Rust and is never read back.
+   * asks the shell to remember it *if* the server accepts it, and
+   * `saveTypedLogin` says where (the host, its shared login or the vault
+   * item). The password goes JS → Rust and is never read back.
    */
   submitCredentials: (
     username: string | null,
     domain: string | null,
     password: string,
     save: boolean,
+    saveTypedLogin?: SaveTypedLogin,
   ) => void;
   /** Dismiss the credentials prompt and abandon the connection attempt. */
   dismissCredentialPrompt: () => void;
@@ -237,7 +246,7 @@ export interface SessionApi {
    *
    * `reprompt` asks the shell to ignore the stored password for this attempt,
    * so a credential the server has already rejected is not silently replayed, * the interactive prompt comes up instead and the user can type a new one
-   * (and tick "Remember" to replace what is in the keychain).
+   * (and choose to save it, to replace what is kept).
    */
   retryConnect: (options?: { reprompt?: boolean }) => void;
 }
@@ -420,6 +429,9 @@ export function useSession(
   const availableRef = useRef(available);
   availableRef.current = available;
   const sessionIdRef = useRef<string>(params.sessionId ?? "");
+  // The ref serves the event filter and the IPC calls; this copy is for
+  // rendering, so the prompt sees an id the connect handed back.
+  const [sessionId, setSessionId] = useState<string | null>(params.sessionId);
   /**
    * The saved host to connect as, read when a connect starts rather than
    * being a reason to start one. A session saved as a host while it is
@@ -767,7 +779,10 @@ export function useSession(
           return;
         }
 
-        if (outcome.sessionId) sessionIdRef.current = outcome.sessionId;
+        if (outcome.sessionId) {
+          sessionIdRef.current = outcome.sessionId;
+          setSessionId(outcome.sessionId);
+        }
 
         // The same safety net for Boundary's permission: it is announced once,
         // and a window that missed it would stay view only for good.
@@ -1093,7 +1108,13 @@ export function useSession(
   }, [sshHostKeyPrompt]);
 
   const submitCredentials = useCallback(
-    (username: string | null, domain: string | null, password: string, save: boolean): void => {
+    (
+      username: string | null,
+      domain: string | null,
+      password: string,
+      save: boolean,
+      saveTypedLogin?: SaveTypedLogin,
+    ): void => {
       // Optimistically close the dialog: the handshake resumes now, and a
       // rejection comes back as a fresh `credentials-required` with a higher
       // `attempt`, which reopens it with the reason shown.
@@ -1105,7 +1126,7 @@ export function useSession(
         mockAuthRef.current.submit(username, password);
         return;
       }
-      void provideCredentials(sid(), username, domain, password, save).catch((err: unknown) => {
+      void provideCredentials(sid(), username, domain, password, save, saveTypedLogin).catch((err: unknown) => {
         setState({
           state: "disconnected",
           reason: err instanceof Error ? err.message : String(err),
@@ -1167,7 +1188,7 @@ export function useSession(
   }, []);
 
   return {
-    state, desktopName, boundaryControl, boundaryClipboardWrite, boundaryRoute, boundaryInputTrouble, screens, stats, certPrompt, sshHostKeyPrompt, credentialRequest, macSession, lastCredentialAnswer, remoteClipboard, bellTick,
+    state, desktopName, boundaryControl, boundaryClipboardWrite, boundaryRoute, boundaryInputTrouble, screens, stats, certPrompt, sshHostKeyPrompt, credentialRequest, sessionId, macSession, lastCredentialAnswer, remoteClipboard, bellTick,
     sshAttached, sshNotice,
     sendInput, sendTerminalInput, sendTerminalResize, disconnect, reconnectNow, setQuality, setViewOnly, refreshScreen,
     requestResize, sendClipboard, releaseAllKeys, captureThumbnail, trustCertificate, setAlwaysRefresh,

@@ -28,7 +28,11 @@ image = { workspace = true }
 fast_image_resize = { workspace = true }
 argon2 = { workspace = true }
 chacha20poly1305 = { workspace = true }
-zeroize = { workspace = true }
+# `serde`: a password read from `bw` JSON deserializes straight into a
+# `Zeroizing<String>`, never into a plain `String` first.
+zeroize = { workspace = true, features = ["serde"] }
+# The item JSON sent to `bw create item` and `bw edit item` on stdin.
+base64 = { workspace = true }
 rand = { workspace = true }
 hex = { workspace = true }
 parking_lot = { workspace = true }

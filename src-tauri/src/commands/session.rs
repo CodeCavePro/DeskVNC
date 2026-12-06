@@ -29,8 +29,10 @@ use vnc_core::{
     RdpEvent, SessionEvent, SessionState,
 };
 
+use super::signin::{Changed, TypedLoginNotSaved, TARGET_CHANGED, TYPED_LOGIN_NOT_SAVED};
 use crate::state::{
-    AppState, ExistingWindow, MachineKey, PendingCredentialSave, SessionEntry, UsedCredential,
+    AppState, ExistingWindow, MachineKey, PendingCredentialSave, SaveTypedLogin, SessionEntry,
+    UsedCredential,
 };
 use crate::windows::validate_session_id;
 use crate::{framing, windows};
@@ -315,6 +317,22 @@ struct CredentialSaveCtx {
     prompts: Arc<Mutex<HashMap<String, vnc_core::CredentialRequest>>>,
     /// What each session signed in with, see `AppState::used_credentials`.
     used: Arc<Mutex<HashMap<String, UsedCredential>>>,
+    /// The password managers, for a typed login kept in one. None only when
+    /// the app never registered them.
+    providers: Option<Arc<vnc_store::ProviderRegistry>>,
+    /// See `AppState::sign_in_writes`.
+    sign_in_writes: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl CredentialSaveCtx {
+    fn typed_deps(&self) -> TypedSaveDeps {
+        TypedSaveDeps {
+            store: self.store.clone(),
+            credentials: self.credentials.clone(),
+            providers: self.providers.clone(),
+            sign_in_writes: self.sign_in_writes.clone(),
+        }
+    }
 }
 
 /// The server accepted what this session typed at its prompt.
@@ -334,75 +352,176 @@ fn drop_unproven_used(used: &Mutex<HashMap<String, UsedCredential>>, session_id:
     }
 }
 
-/// Write a proven credential to the keychain and flip the profile's
-/// `has_password` flag.
+/// What a save of a typed login writes through.
+#[derive(Clone)]
+struct TypedSaveDeps {
+    store: Arc<vnc_store::Store>,
+    credentials: Arc<vnc_store::CredentialStore>,
+    providers: Option<Arc<vnc_store::ProviderRegistry>>,
+    sign_in_writes: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl TypedSaveDeps {
+    fn of(app: &AppHandle, state: &AppState) -> Self {
+        Self {
+            store: state.store.clone(),
+            credentials: state.credentials.clone(),
+            providers: app
+                .try_state::<super::providers::Providers>()
+                .map(|p| p.0.clone()),
+            sign_in_writes: state.sign_in_writes.clone(),
+        }
+    }
+}
+
+/// What a save of a typed login did, for the events its caller sends.
+#[derive(Debug, Default)]
+struct TypedSaved {
+    changed: Changed,
+    /// It was not saved where the prompt said: a code and a sentence.
+    not_saved: Option<(String, String)>,
+}
+
+impl TypedSaved {
+    fn target_changed() -> Self {
+        Self {
+            changed: Changed::default(),
+            not_saved: Some(("target-changed".into(), TARGET_CHANGED.into())),
+        }
+    }
+}
+
+/// Tell the windows what a typed save changed, and the session's windows
+/// when it was not saved where the prompt said.
+fn report_typed_save(app: &AppHandle, session_id: &str, host_id: &str, saved: TypedSaved) {
+    super::signin::announce(app, &saved.changed);
+    if let Some((code, message)) = saved.not_saved {
+        let _ = app.emit(
+            TYPED_LOGIN_NOT_SAVED,
+            TypedLoginNotSaved {
+                session_id: session_id.to_string(),
+                host_id: host_id.to_string(),
+                code,
+                message,
+            },
+        );
+    }
+}
+
+/// Write a proven credential where the prompt said to keep it.
 ///
 /// Only ever called once the server has accepted the password (see
-/// [`authentication_proves_the_credential`] and [`PendingCredentialSave`]). Keychain
-/// and SQLite IO are synchronous, hence `spawn_blocking`.
+/// [`authentication_proves_the_credential`] and [`PendingCredentialSave`]). Keychain,
+/// SQLite and the password manager are synchronous, hence `spawn_blocking`.
 fn persist_credentials(
+    app: &AppHandle,
     ctx: &CredentialSaveCtx,
+    session_id: &str,
     profile_id: String,
     pending: PendingCredentialSave,
 ) {
-    let store = ctx.store.clone();
-    let credentials = ctx.credentials.clone();
+    let deps = ctx.typed_deps();
+    let app = app.clone();
+    let session_id = session_id.to_string();
     tauri::async_runtime::spawn_blocking(move || {
-        write_credentials(&store, &credentials, &profile_id, &pending);
+        let saved = write_credentials(&deps, &profile_id, &pending);
+        // The typed password goes now, whatever happened to it.
+        drop(pending);
+        report_typed_save(&app, &session_id, &profile_id, saved);
     });
 }
 
 /// The blocking half of [`persist_credentials`]. Split out so the adopt-a-host
 /// path can write the profile and its credential on one blocking thread,
 /// in that order.
+///
+/// Holds `sign_in_writes` throughout, like every write of a host's sign in,
+/// so a connect and an open editor cannot interleave their writes.
 fn write_credentials(
-    store: &vnc_store::Store,
-    credentials: &vnc_store::CredentialStore,
+    deps: &TypedSaveDeps,
     profile_id: &str,
     pending: &PendingCredentialSave,
-) {
-    // Merge rather than replace: a host may already have an SSH
-    // passphrase stored alongside its VNC password.
-    let existing = match credentials.load(profile_id) {
-        Ok(existing) => existing,
-        Err(e) => {
-            tracing::warn!("could not read existing credentials before save: {e}");
-            None
-        }
+) -> TypedSaved {
+    let _writes = deps.sign_in_writes.blocking_lock();
+    match pending.target {
+        SaveTypedLogin::None => TypedSaved::default(),
+        SaveTypedLogin::Host => write_host_login(deps, profile_id, pending),
+        SaveTypedLogin::Credential => write_shared_login(deps, profile_id, pending),
+        SaveTypedLogin::Vault => write_vault_login(deps, profile_id, pending),
+    }
+}
+
+/// The host's own login: merged over what the host already keeps.
+fn write_host_login(
+    deps: &TypedSaveDeps,
+    profile_id: &str,
+    pending: &PendingCredentialSave,
+) -> TypedSaved {
+    let mut saved = TypedSaved::default();
+    // Only the fields this login fills, merged by the store over what the
+    // host already keeps (an SSH passphrase beside a VNC password). The
+    // fields the protocol's login leaves empty are cleared in the same
+    // write: for RDP the legacy domain, which must not pair up with a user
+    // name typed whole, and for VNC the other slot. `write_fields` parks the
+    // clears with the values when the store is locked; a whole-blob save
+    // would park only the values, and the old domain would come back on
+    // unlock.
+    let clear = match pending.protocol {
+        ProtocolKind::Rdp => vec![
+            vnc_store::CredentialField::RdpUser,
+            vnc_store::CredentialField::RdpDomain,
+        ],
+        ProtocolKind::Vnc => vec![
+            vnc_store::CredentialField::VncPassword,
+            vnc_store::CredentialField::VencryptUser,
+            vnc_store::CredentialField::VencryptPass,
+        ],
+        _ => Vec::new(),
     };
-    let merged = pending.merge_into(existing);
-    match credentials.save(profile_id, &merged) {
-        Ok(()) => {}
+    // A clear is skipped for a field the write sets, so listing every field
+    // of the login clears exactly the ones it leaves empty.
+    let mut write = vnc_store::CredentialWrite {
+        set: pending.merge_into(None),
+        clear,
+    };
+    let result = deps.credentials.write_fields(profile_id, &write);
+    super::signin::wipe_blob(&mut write.set);
+    let written = match result {
+        Ok(()) => true,
         // The store kept it and told the windows, which ask for the master
         // password; the unlock writes it and sets the key icon.
         Err(vnc_store::Error::Locked) => {
             tracing::info!(profile = %profile_id, "credentials wait for the credential file to be unlocked");
-            return;
+            false
         }
         Err(e) => {
             tracing::warn!(profile = %profile_id, "failed to save credentials: {e}");
-            return;
+            return saved;
         }
-    }
-    // Mirror the flag the library uses to draw the key icon. A failure
-    // here is cosmetic, the secret itself is already stored.
-    match store.get_host(profile_id) {
+    };
+    match deps.store.get_host(profile_id) {
         Ok(Some(mut profile)) => {
-            // A host that signed in with a saved credential and was then
-            // given something else at the prompt keeps what it was given:
-            // it is unlinked, or the saved credential would be written over
-            // the typed one again on the next connect. The saved credential
-            // itself is left alone, because other hosts may still be right
-            // with it (issue #98).
-            let unlink = unlink_after_typed_save(&profile);
+            // The prompt said this host stops using its shared login, so it
+            // is unlinked here, the one place a typed save unlinks, or the
+            // shared login would sign in again on the next connect. The
+            // shared login itself is left alone: other hosts may use it.
+            let unlink = profile
+                .credential_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty());
             if unlink {
-                tracing::info!(profile = %profile_id, "a typed credential replaces the saved one this host used");
+                tracing::info!(profile = %profile_id, "a typed login replaces the shared one this host used");
                 profile.credential_id = None;
             }
-            if !profile.has_password || unlink {
+            // Mirror the flag the library uses to draw the key icon. A
+            // failure here is cosmetic, the secret itself is stored.
+            let flag = written && !profile.has_password;
+            if flag {
                 profile.has_password = true;
-                if let Err(e) = store.save_host(&profile) {
-                    tracing::warn!(profile = %profile_id, "failed to set has_password: {e}");
+            }
+            if unlink || flag {
+                if let Err(e) = deps.store.save_host(&profile) {
+                    tracing::warn!(profile = %profile_id, "failed to update the host after a typed save: {e}");
                 }
             }
         }
@@ -411,17 +530,166 @@ fn write_credentials(
         }
         Err(e) => tracing::warn!(profile = %profile_id, "could not load profile: {e}"),
     }
+    saved.changed.host(profile_id);
     tracing::info!(profile = %profile_id, "saved credentials after a successful connect");
+    saved
 }
 
-/// Whether a proven save typed at a prompt has to unlink the host from the
-/// saved credential it named. Any link at all: the save is what the person
-/// typed for this host, and the link would hide it.
-fn unlink_after_typed_save(profile: &vnc_store::HostProfile) -> bool {
-    profile
-        .credential_id
-        .as_deref()
-        .is_some_and(|id| !id.is_empty())
+/// The shared login the host names, when it is still the one the prompt
+/// was opened for.
+fn still_named(
+    store: &vnc_store::Store,
+    profile_id: &str,
+    credential_id: Option<&str>,
+) -> Option<vnc_store::CredentialProfile> {
+    let credential_id = credential_id.filter(|id| !id.is_empty())?;
+    let host = store.get_host(profile_id).ok().flatten()?;
+    if host.credential_id.as_deref() != Some(credential_id) {
+        return None;
+    }
+    store.get_credential(credential_id).ok().flatten()
+}
+
+/// The one user name a typed login is kept under: `CORP\alice`, never
+/// `alice` with a domain beside it, or an item's `CORP\alice` would become
+/// `alice` for every host that uses it. None when nothing was typed.
+fn joined_user_name(pending: &PendingCredentialSave) -> Option<String> {
+    qualified_username(
+        pending.protocol,
+        pending.username.clone(),
+        pending.domain.as_deref(),
+    )
+    .filter(|u| !u.trim().is_empty())
+}
+
+/// A shared DeskVNC login: its user name, then its password. Never falls
+/// back to the host's own: the prompt said where, and anywhere else would
+/// be a surprise.
+fn write_shared_login(
+    deps: &TypedSaveDeps,
+    profile_id: &str,
+    pending: &PendingCredentialSave,
+) -> TypedSaved {
+    let Some(mut row) = still_named(&deps.store, profile_id, pending.credential_id.as_deref())
+        .filter(|row| {
+            row.vault.is_none()
+                && row.credential_kind() == Some(vnc_store::CredentialKind::Password)
+        })
+    else {
+        tracing::info!(profile = %profile_id, "the shared login changed since the prompt opened; the typed login was not saved");
+        return TypedSaved::target_changed();
+    };
+    let mut saved = TypedSaved::default();
+    row.username = joined_user_name(pending)
+        .or_else(|| crate::state::join_domain(row.username.as_deref(), row.domain.as_deref()));
+    row.domain = None;
+    row.has_secret = true;
+    if let Err(e) = deps.store.save_credential(&row) {
+        tracing::warn!(credential = %row.id, "could not save the shared login's user name: {e}");
+        return saved;
+    }
+    let mut write = vnc_store::CredentialWrite {
+        set: vnc_store::StoredCredentials {
+            secret: Some(pending.password.clone()),
+            ..Default::default()
+        },
+        clear: Vec::new(),
+    };
+    let result = deps.credentials.write_fields(
+        &vnc_store::CredentialProfile::secret_account(&row.id),
+        &write,
+    );
+    super::signin::wipe_blob(&mut write.set);
+    match result {
+        // Locked: parked, and written when the store is unlocked.
+        Ok(()) | Err(vnc_store::Error::Locked) => {}
+        Err(e) => {
+            tracing::warn!(credential = %row.id, "could not save the shared login's password: {e}")
+        }
+    }
+    saved.changed.credential(&row.id);
+    saved.changed.host(profile_id);
+    saved
+}
+
+/// A login kept in a password manager: the item itself is updated. The
+/// provider compares the user name with the item's own, read just before
+/// the write, never with the cached one, which may be stale.
+fn write_vault_login(
+    deps: &TypedSaveDeps,
+    profile_id: &str,
+    pending: &PendingCredentialSave,
+) -> TypedSaved {
+    let Some(vault) = still_named(&deps.store, profile_id, pending.credential_id.as_deref())
+        .and_then(|row| row.vault)
+        .filter(|v| Some(v.item_id.as_str()) == pending.vault_item_id.as_deref())
+    else {
+        tracing::info!(profile = %profile_id, "the password manager item changed since the prompt opened; the typed login was not saved");
+        return TypedSaved::target_changed();
+    };
+    let provider = match deps.providers.as_ref().map(|r| r.get(&vault.provider)) {
+        Some(Ok(provider)) => provider,
+        Some(Err(e)) => return vault_not_saved(&e),
+        None => return vault_not_saved(&vnc_store::Error::UnknownProvider(vault.provider.clone())),
+    };
+    let update = vnc_store::LoginUpdate {
+        username: joined_user_name(pending),
+        password: Some(pending.password.clone().into()),
+        ..Default::default()
+    };
+    match provider.update_login(&vault.item_id, &update) {
+        Ok(()) => {
+            let mut saved = TypedSaved::default();
+            if let Some(id) = pending.credential_id.as_deref() {
+                saved.changed.credential(id);
+            }
+            saved.changed.host(profile_id);
+            saved
+        }
+        Err(e) => {
+            tracing::warn!(profile = %profile_id, "could not update the password manager item: {e}");
+            vault_not_saved(&e)
+        }
+    }
+}
+
+fn vault_not_saved(e: &vnc_store::Error) -> TypedSaved {
+    TypedSaved {
+        changed: Changed::default(),
+        not_saved: Some((super::signin::provider_code_name(e), e.to_string())),
+    }
+}
+
+/// Where a password typed at a prompt is to be kept. `saveTypedLogin` from
+/// a current prompt; from an older one, only `save`, which meant the host.
+fn typed_login_target(save: bool, save_typed_login: Option<SaveTypedLogin>) -> SaveTypedLogin {
+    save_typed_login.unwrap_or(if save {
+        SaveTypedLogin::Host
+    } else {
+        SaveTypedLogin::None
+    })
+}
+
+/// The shared login a host names, and the item it keeps its login in, read
+/// when the prompt is answered, so a later save can tell whether either
+/// changed in between.
+fn sign_in_of(
+    store: &vnc_store::Store,
+    profile_id: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let Some(host) = profile_id.and_then(|id| store.get_host(id).ok().flatten()) else {
+        return (None, None);
+    };
+    let Some(credential_id) = host.credential_id.filter(|id| !id.is_empty()) else {
+        return (None, None);
+    };
+    let item = store
+        .get_credential(&credential_id)
+        .ok()
+        .flatten()
+        .and_then(|row| row.vault)
+        .map(|v| v.item_id);
+    (Some(credential_id), item)
 }
 
 /// Where a proven credential belongs.
@@ -475,9 +743,12 @@ fn adopt_session_host(
 ) {
     let app = app.clone();
     let store = ctx.store.clone();
-    let credentials = ctx.credentials.clone();
+    let deps = ctx.typed_deps();
     let sessions = sessions.clone();
     let session_id = session_id.to_string();
+    // A host made just now has no shared login to keep it in.
+    let mut pending = pending;
+    pending.target = SaveTypedLogin::Host;
     tauri::async_runtime::spawn_blocking(move || {
         // The session's own protocol, not a default: quick connecting to
         // `rdp://box`, ticking remember and getting a saved host that says
@@ -502,7 +773,9 @@ fn adopt_session_host(
         if let Err(e) = store.touch_connected(&profile.id) {
             tracing::warn!(profile = %profile.id, "failed to record the connection: {e}");
         }
-        write_credentials(&store, &credentials, &profile.id, &pending);
+        let saved = write_credentials(&deps, &profile.id, &pending);
+        drop(pending);
+        report_typed_save(&app, &session_id, &profile.id, saved);
         tracing::info!(
             session = %session_id, profile = %profile.id,
             "saved a host profile for an ad-hoc session that remembered its password"
@@ -644,7 +917,7 @@ fn persist_now(
     };
     match (home, pending) {
         (CredentialHome::Profile(profile_id), Some(pending)) => {
-            persist_credentials(ctx, profile_id, pending)
+            persist_credentials(app, ctx, session_id, profile_id, pending)
         }
         (CredentialHome::AdoptEndpoint { address, port }, Some(pending)) => adopt_session_host(
             app, ctx, sessions, session_id, protocol, address, port, pending,
@@ -1459,17 +1732,56 @@ pub async fn connect_session(
         if !with_password {
             tracing::info!(profile = %pid, "ignoring the stored password for this attempt");
         }
+        // A host whose saved credential is kept in a password manager signs
+        // in with that item (`vnc_store::linked_vault_item`). It is fetched
+        // now, in Rust, and laid over what DeskVNC holds for this host, so an
+        // SSH key passphrase or an RD Gateway password saved here still
+        // applies.
+        //
+        // The vault is not read when the caller asked to be prompted: that
+        // request means "not the saved password", and the vault's is the
+        // saved password of such a host. The host still names the credential,
+        // though. What DeskVNC holds for it is some other account (the one
+        // the host saved for itself before), and that must not come back as
+        // the user name and domain the prompt opens with. So an empty sign in
+        // is laid over it, which drops those the same way a fetched item does.
+        let linked = match &profile {
+            Some(profile) => {
+                if with_password {
+                    super::providers::linked_credentials(&app, window.label(), profile, kind)
+                        .await?
+                } else if super::providers::link_in_effect(&app, profile).await? {
+                    Some(vnc_store::StoredCredentials::default())
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
         let credentials = state.credentials.clone();
         let store = state.store.clone();
         let lookup = pid.clone();
         // The host's own entry, with the saved credential it names (if any)
         // written over it, so a change to a shared password reaches every
         // host that uses it (issue #98).
-        match super::blocking(move || {
+        let loaded = super::blocking(move || {
             vnc_store::resolve_host_credentials(&store, &credentials, &lookup)
         })
-        .await
-        {
+        .await;
+        let loaded = match (loaded, linked) {
+            (Ok(stored), Some(linked)) => {
+                // Only what the vault item has no slot for is kept; see
+                // `without_sign_in`.
+                let base = stored.map(|saved| super::providers::without_sign_in(saved, kind));
+                Ok(Some(vnc_store::overlay_credentials(base, &linked)))
+            }
+            (Err(e), Some(linked)) => {
+                tracing::warn!("could not load stored credentials beside the linked item: {e}");
+                Ok(Some(linked))
+            }
+            (loaded, None) => loaded,
+        };
+        match loaded {
             Ok(Some(stored)) => {
                 // The profile's configured domain wins over the stored one:
                 // the blob is where a domain typed at a prompt lands, the
@@ -1633,6 +1945,9 @@ pub async fn connect_session(
             "protocol": kind,
         }),
     );
+    let providers = app
+        .try_state::<super::providers::Providers>()
+        .map(|p| p.0.clone());
     forward_events(
         app,
         state.sessions.clone(),
@@ -1642,6 +1957,8 @@ pub async fn connect_session(
             pending: state.pending_credentials.clone(),
             prompts: state.pending_prompts.clone(),
             used: state.used_credentials.clone(),
+            providers,
+            sign_in_writes: state.sign_in_writes.clone(),
         },
         id.clone(),
         window_label,
@@ -2254,11 +2571,16 @@ pub async fn provide_credentials(
     // successfully; that is the whole compatibility story for this command.
     domain: Option<String>,
     password: String,
+    // The old prompt's "remember" box. Read only when `save_typed_login` is
+    // absent, where true means the host's own login.
     save: bool,
+    // Where the prompt said to keep the login. Which shared login or item
+    // that is, is read here from the store, never taken from the webview.
+    save_typed_login: Option<SaveTypedLogin>,
 ) -> Result<(), String> {
     // Resolve the sender first so an unknown session id rejects *before* the
     // secret is copied anywhere.
-    let (sender, protocol, machine) = {
+    let (sender, protocol, machine, profile_id) = {
         let sessions = state.sessions.lock();
         let entry = sessions
             .get(&session_id)
@@ -2267,8 +2589,19 @@ pub async fn provide_credentials(
             entry.handle.commands.clone(),
             entry.protocol(),
             entry.machine_key(),
+            entry.profile_id.clone(),
         )
     };
+    let target = typed_login_target(save, save_typed_login);
+    let save = target != SaveTypedLogin::None;
+    let (credential_id, vault_item_id) =
+        if matches!(target, SaveTypedLogin::Credential | SaveTypedLogin::Vault) {
+            let store = state.store.clone();
+            super::blocking(move || Ok::<_, String>(sign_in_of(&store, profile_id.as_deref())))
+                .await?
+        } else {
+            (None, None)
+        };
 
     // The question has been answered; a late-subscribing window must not be
     // handed a stale prompt.
@@ -2287,6 +2620,9 @@ pub async fn provide_credentials(
                 username: username.clone(),
                 domain: domain.clone(),
                 password: password.clone(),
+                target,
+                credential_id: credential_id.clone(),
+                vault_item_id: vault_item_id.clone(),
             },
             remember: save,
             proven: false,
@@ -2301,6 +2637,9 @@ pub async fn provide_credentials(
                 username: username.clone(),
                 domain: domain.clone(),
                 password: password.clone(),
+                target,
+                credential_id,
+                vault_item_id,
             },
         );
     } else {
@@ -2445,15 +2784,15 @@ pub async fn bind_session_to_host(
         })
         .flatten();
     let credentials_saved = credential.is_some();
-    if let Some(credential) = credential {
-        let store = state.store.clone();
-        let credentials = state.credentials.clone();
+    if let Some(mut credential) = credential {
+        // "Add to saved hosts" keeps what was typed as this host's own.
+        credential.target = SaveTypedLogin::Host;
+        let deps = TypedSaveDeps::of(&app, state.inner());
         let id = profile.id.clone();
-        super::blocking(move || {
-            write_credentials(&store, &credentials, &id, &credential);
-            Ok::<(), String>(())
-        })
-        .await?;
+        let saved =
+            super::blocking(move || Ok::<_, String>(write_credentials(&deps, &id, &credential)))
+                .await?;
+        report_typed_save(&app, &session_id, &profile.id, saved);
     }
 
     tracing::info!(
@@ -2479,10 +2818,12 @@ pub async fn bind_session_to_host(
 /// `ClientCommand::ProvideCredentials` carries no domain field, and the RDP
 /// driver already splits a down-level `DOMAIN\user` before it builds the
 /// CredSSP identity, so `DOMAIN\user` is the one shape that survives the
-/// existing command unchanged. The keychain still stores the two separately,
-/// which is what the host editor shows and what the next connect reads.
+/// existing command unchanged. It is also the shape a user name is saved in:
+/// folded as `DOMAIN\user`, never with a separate domain beside it.
 ///
-/// A name that already carries a domain is left alone, and so is a UPN: an
+/// The fold itself is [`crate::state::join_domain`], the one rule for every save, so a
+/// typed save and an editor save store the same name for the same input. A
+/// name that already carries a domain is left alone, and so is a UPN: an
 /// RDP server accepts `alice@corp.example` with an empty domain, and pinning
 /// a NetBIOS domain in front of one fails against Entra ID and against any
 /// forest whose NetBIOS name is not the DNS label.
@@ -2491,14 +2832,12 @@ fn qualified_username(
     username: Option<String>,
     domain: Option<&str>,
 ) -> Option<String> {
-    let (ProtocolKind::Rdp, Some(domain), Some(user)) = (protocol, domain, username.as_deref())
-    else {
-        return username;
-    };
-    if user.contains('\\') || user.contains('@') || user.is_empty() {
+    if protocol != ProtocolKind::Rdp {
         return username;
     }
-    Some(format!("{domain}\\{user}"))
+    // `join_domain` answers None for an empty or blank name; that name goes
+    // on as it came, so the driver sees what it saw before.
+    crate::state::join_domain(username.as_deref(), domain).or(username)
 }
 
 /// Answer a `mac-session-choice`: `share` asks the person at the Mac to share
@@ -3261,17 +3600,354 @@ mod credential_keeping_tests {
         ));
     }
 
-    /// A password typed at the prompt for a host on a saved credential is
-    /// kept on that host, which then stops following the saved one, or the
-    /// next connect would send the saved one again (issue #98).
+    /// The prompt's save of a typed login, against a throwaway library and
+    /// a fake password manager.
+    mod typed_saves {
+        use super::*;
+        use crate::commands::signin::test_support::{Env, VAULT_PASSWORD};
+        use vnc_store::HostProfile;
+
+        const TYPED: &str = "S3cret-typed";
+
+        fn deps(env: &Env) -> TypedSaveDeps {
+            TypedSaveDeps {
+                store: env.store.clone(),
+                credentials: env.credentials.clone(),
+                providers: Some(env.registry.clone()),
+                sign_in_writes: Arc::new(tokio::sync::Mutex::new(())),
+            }
+        }
+
+        /// What the prompt holds once the server said yes: what was typed,
+        /// and where it said to keep it, read from the store when it was
+        /// answered.
+        fn typed(
+            env: &Env,
+            host: &HostProfile,
+            protocol: ProtocolKind,
+            user: &str,
+            domain: Option<&str>,
+            target: SaveTypedLogin,
+        ) -> PendingCredentialSave {
+            let (credential_id, vault_item_id) = sign_in_of(&env.store, Some(&host.id));
+            PendingCredentialSave {
+                protocol,
+                username: Some(user.to_string()),
+                domain: domain.map(str::to_string),
+                password: TYPED.to_string(),
+                target,
+                credential_id,
+                vault_item_id,
+            }
+        }
+
+        #[test]
+        fn typed_host_save_unlinks_explicitly() {
+            let env = Env::new();
+            let host = env.host(ProtocolKind::Rdp, "srv01.corp");
+            let shared = env.shared("Office admin", Some("admin"), "S3cret-keychain");
+            let host = env.point(&host, &shared);
+            let pending = typed(
+                &env,
+                &host,
+                ProtocolKind::Rdp,
+                "alice",
+                Some("CORP"),
+                SaveTypedLogin::Host,
+            );
+            let saved = write_credentials(&deps(&env), &host.id, &pending);
+            assert!(saved.not_saved.is_none());
+            assert_eq!(saved.changed.host_ids, vec![host.id.clone()]);
+            let host = env.reload(&host);
+            assert_eq!(host.credential_id, None);
+            assert!(host.has_password);
+            let own = env.own(&host);
+            assert_eq!(own.rdp_user.as_deref(), Some("CORP\\alice"));
+            assert_eq!(own.rdp_domain, None);
+            assert_eq!(own.rdp_password.as_deref(), Some(TYPED));
+            // The shared login is left as it was, for the hosts still on it.
+            assert_eq!(env.secret_of(&shared).as_deref(), Some("S3cret-keychain"));
+        }
+
+        /// Typed while the credential file is locked: the legacy domain's
+        /// clear is parked with the new user name, so the unlock does not
+        /// pair `CORP` with a name typed without it.
+        #[test]
+        fn typed_host_save_while_locked_clears_the_legacy_domain_on_unlock() {
+            let env = Env::new();
+            let host = env.host(ProtocolKind::Rdp, "srv01.corp");
+            env.keep_own(
+                &host,
+                vnc_store::StoredCredentials {
+                    rdp_user: Some("bob".into()),
+                    rdp_domain: Some("CORP".into()),
+                    rdp_password: Some("S3cret-old".into()),
+                    ssh_passphrase: Some("S3cret-passphrase".into()),
+                    ..Default::default()
+                },
+            );
+            env.credentials.lock();
+            let pending = typed(
+                &env,
+                &host,
+                ProtocolKind::Rdp,
+                "alice",
+                None,
+                SaveTypedLogin::Host,
+            );
+            let saved = write_credentials(&deps(&env), &host.id, &pending);
+            assert!(saved.not_saved.is_none());
+            env.credentials.unlock("test master password").unwrap();
+            let own = env.own(&host);
+            assert_eq!(
+                (own.rdp_user.as_deref(), own.rdp_domain.as_deref()),
+                (Some("alice"), None)
+            );
+            assert_eq!(own.rdp_password.as_deref(), Some(TYPED));
+            assert_eq!(
+                own.ssh_passphrase.as_deref(),
+                Some("S3cret-passphrase"),
+                "what else the host keeps stays"
+            );
+        }
+
+        /// A VNC password typed for one slot empties the other, as the
+        /// editor's save does, so Security Auto does not keep using an old
+        /// account pair.
+        #[test]
+        fn typed_vnc_host_save_empties_the_other_slot() {
+            let env = Env::new();
+            let host = env.host(ProtocolKind::Vnc, "pi.local");
+            env.keep_own(
+                &host,
+                vnc_store::StoredCredentials {
+                    vnc_password: Some("S3cret-old".into()),
+                    ..Default::default()
+                },
+            );
+            let pending = typed(
+                &env,
+                &host,
+                ProtocolKind::Vnc,
+                "pi",
+                None,
+                SaveTypedLogin::Host,
+            );
+            write_credentials(&deps(&env), &host.id, &pending);
+            let own = env.own(&host);
+            assert_eq!(
+                (
+                    own.vencrypt_user.as_deref(),
+                    own.vencrypt_pass.as_deref(),
+                    own.vnc_password.as_deref()
+                ),
+                (Some("pi"), Some(TYPED), None)
+            );
+        }
+
+        #[test]
+        fn typed_credential_save_updates_the_shared_login() {
+            let env = Env::new();
+            let host = env.host(ProtocolKind::Rdp, "srv01.corp");
+            let shared = env.shared("Office admin", Some("admin"), "S3cret-keychain");
+            let host = env.point(&host, &shared);
+            let pending = typed(
+                &env,
+                &host,
+                ProtocolKind::Rdp,
+                "bob",
+                Some("CORP"),
+                SaveTypedLogin::Credential,
+            );
+            let saved = write_credentials(&deps(&env), &host.id, &pending);
+            assert!(saved.not_saved.is_none());
+            assert_eq!(saved.changed.credential_ids, vec![shared.clone()]);
+            let row = env.row(&shared);
+            assert_eq!(row.username.as_deref(), Some("CORP\\bob"));
+            assert_eq!(row.domain, None);
+            assert_eq!(env.secret_of(&shared).as_deref(), Some(TYPED));
+            assert_eq!(
+                env.reload(&host).credential_id.as_deref(),
+                Some(shared.as_str())
+            );
+            assert_eq!(
+                env.own(&host).rdp_password,
+                None,
+                "nothing kept on the host"
+            );
+        }
+
+        /// The host was pointed at another login after the prompt opened:
+        /// nothing is written anywhere, and the windows hear why.
+        #[test]
+        fn typed_credential_save_never_falls_back_to_host() {
+            let env = Env::new();
+            let host = env.host(ProtocolKind::Rdp, "srv01.corp");
+            let first = env.shared("Office admin", Some("admin"), "S3cret-keychain");
+            let host = env.point(&host, &first);
+            let pending = typed(
+                &env,
+                &host,
+                ProtocolKind::Rdp,
+                "bob",
+                None,
+                SaveTypedLogin::Credential,
+            );
+            let second = env.shared("Help desk", Some("help"), "S3cret-keychain");
+            let host = env.point(&host, &second);
+
+            let saved = write_credentials(&deps(&env), &host.id, &pending);
+            let (code, message) = saved.not_saved.unwrap();
+            assert_eq!(code, "target-changed");
+            assert_eq!(
+                message,
+                "The login changed since the prompt opened; nothing was saved."
+            );
+            assert!(saved.changed.host_ids.is_empty());
+            assert!(env.credentials.load(&host.id).unwrap().is_none());
+            assert_eq!(env.row(&first).username.as_deref(), Some("admin"));
+            assert_eq!(env.row(&second).username.as_deref(), Some("help"));
+            assert_eq!(env.secret_of(&first).as_deref(), Some("S3cret-keychain"));
+            assert_eq!(
+                env.reload(&host).credential_id.as_deref(),
+                Some(second.as_str())
+            );
+        }
+
+        /// The prompt sent the domain apart, as an older one does; the item
+        /// gets the one joined name, never the bare one.
+        #[test]
+        fn typed_vault_save_joins_the_domain() {
+            let env = Env::new();
+            let host = env.host(ProtocolKind::Rdp, "srv01.corp");
+            let item = env.vault_row("item-1");
+            let host = env.point(&host, &item);
+            let pending = typed(
+                &env,
+                &host,
+                ProtocolKind::Rdp,
+                "alice",
+                Some("CORP"),
+                SaveTypedLogin::Vault,
+            );
+            assert_eq!(pending.vault_item_id.as_deref(), Some("item-1"));
+            let saved = write_credentials(&deps(&env), &host.id, &pending);
+            assert!(saved.not_saved.is_none());
+            let updated = env.fake.updated.lock().unwrap().clone();
+            assert_eq!(updated.len(), 1);
+            assert_eq!(updated[0].item, "item-1");
+            assert_eq!(updated[0].username.as_deref(), Some("CORP\\alice"));
+            assert_eq!(updated[0].password.as_deref(), Some(TYPED));
+            assert!(
+                env.credentials.load(&host.id).unwrap().is_none(),
+                "nothing kept on the host"
+            );
+
+            // Refused by the vault: said, with the provider's code, and no
+            // password in what the windows hear.
+            env.fake
+                .fail_update
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let saved = write_credentials(&deps(&env), &host.id, &pending);
+            let (code, message) = saved.not_saved.unwrap();
+            assert_eq!(code, "no-edit-permission");
+            assert!(!message.contains(TYPED) && !message.contains(VAULT_PASSWORD));
+
+            // Pointed at another item since: not written.
+            let other = env.vault_row("item-2");
+            env.point(&host, &other);
+            let saved = write_credentials(&deps(&env), &host.id, &pending);
+            assert_eq!(saved.not_saved.unwrap().0, "target-changed");
+            assert_eq!(env.fake.updated.lock().unwrap().len(), 1);
+        }
+
+        /// A typed save waits for an editor's save in progress, and the other
+        /// way round.
+        #[test]
+        fn typed_save_holds_sign_in_writes() {
+            let env = Env::new();
+            let host = env.host(ProtocolKind::Vnc, "mac.local");
+            let deps = deps(&env);
+            let pending = typed(
+                &env,
+                &host,
+                ProtocolKind::Vnc,
+                "alex",
+                None,
+                SaveTypedLogin::Host,
+            );
+            let held = deps.sign_in_writes.clone().try_lock_owned().unwrap();
+            let (done, finished) = std::sync::mpsc::channel();
+            let id = host.id.clone();
+            let worker = {
+                let deps = deps.clone();
+                std::thread::spawn(move || {
+                    write_credentials(&deps, &id, &pending);
+                    done.send(()).unwrap();
+                })
+            };
+            assert!(
+                finished.recv_timeout(Duration::from_millis(300)).is_err(),
+                "wrote while another save held the lock"
+            );
+            assert!(env.credentials.load(&host.id).unwrap().is_none());
+            drop(held);
+            finished.recv_timeout(Duration::from_secs(30)).unwrap();
+            worker.join().unwrap();
+            assert_eq!(env.own(&host).vencrypt_pass.as_deref(), Some(TYPED));
+        }
+
+        #[test]
+        fn absent_save_typed_login_maps_from_save() {
+            assert_eq!(typed_login_target(true, None), SaveTypedLogin::Host);
+            assert_eq!(typed_login_target(false, None), SaveTypedLogin::None);
+            assert_eq!(
+                typed_login_target(true, Some(SaveTypedLogin::Vault)),
+                SaveTypedLogin::Vault
+            );
+            assert_eq!(
+                typed_login_target(true, Some(SaveTypedLogin::None)),
+                SaveTypedLogin::None
+            );
+            assert_eq!(
+                serde_json::from_str::<SaveTypedLogin>("\"credential\"").unwrap(),
+                SaveTypedLogin::Credential
+            );
+        }
+
+        /// Nothing asked for, nothing written.
+        #[test]
+        fn a_none_target_writes_nothing() {
+            let env = Env::new();
+            let host = env.host(ProtocolKind::Vnc, "mac.local");
+            let pending = typed(
+                &env,
+                &host,
+                ProtocolKind::Vnc,
+                "alex",
+                None,
+                SaveTypedLogin::None,
+            );
+            let saved = write_credentials(&deps(&env), &host.id, &pending);
+            assert!(saved.changed.host_ids.is_empty() && saved.not_saved.is_none());
+            assert!(env.credentials.load(&host.id).unwrap().is_none());
+        }
+    }
+
+    /// A host saved by an older build keeps its domain apart from the user
+    /// name; with no domain configured, the connect still signs in with it.
     #[test]
-    fn a_typed_save_unlinks_a_host_from_its_saved_credential() {
-        let mut host = vnc_store::HostProfile::default();
-        assert!(!unlink_after_typed_save(&host));
-        host.credential_id = Some(String::new());
-        assert!(!unlink_after_typed_save(&host));
-        host.credential_id = Some("cred-1".into());
-        assert!(unlink_after_typed_save(&host));
+    fn stored_credentials_for_rdp_keeps_the_domain_fallback() {
+        let stored = vnc_store::StoredCredentials {
+            rdp_user: Some("alice".into()),
+            rdp_domain: Some("CORP".into()),
+            rdp_password: Some("pw".into()),
+            ..Default::default()
+        };
+        let got = stored_credentials_for(ProtocolKind::Rdp, stored, None, false);
+        assert_eq!(got.username.as_deref(), Some("alice"));
+        assert_eq!(got.domain.as_deref(), Some("CORP"));
+        assert_eq!(got.password.as_deref(), Some("pw"));
     }
 
     fn stored() -> vnc_store::StoredCredentials {
@@ -3373,6 +4049,13 @@ mod save_session_as_host_tests {
                 username: username.map(str::to_string),
                 domain: None,
                 password: uuid::Uuid::new_v4().to_string(),
+                target: if remember {
+                    SaveTypedLogin::Host
+                } else {
+                    SaveTypedLogin::None
+                },
+                credential_id: None,
+                vault_item_id: None,
             },
             remember,
             proven: false,

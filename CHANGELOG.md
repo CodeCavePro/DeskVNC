@@ -10,6 +10,106 @@ to stored data and to the IPC contract between the Rust core and the frontend.
 
 ## [Unreleased]
 
+### Added
+
+* The host editor has one Sign in section under Address and Port. It says
+  where the login is kept, which login it is, and shows the user name and
+  password, with nothing opened on top of the editor. VNC's Security type
+  moved into it.
+* One User name box for Remote Desktop. Type CORP\alice or alice@corp.example
+  and the line under it says how DeskVNC signs in. A domain from an imported
+  .rdp file shows there too and can be cleared.
+* A login can be kept in Bitwarden, for VNC, RDP and SSH hosts that sign in
+  with a password, and for the Files panel of such an SSH host. Pick the item
+  in the Sign in section; logins whose address matches the host are listed
+  first, before you type, and each shows the address that matched. DeskVNC
+  keeps which item it is, with its name, user name and addresses for display,
+  and reads the password from Bitwarden each time you connect, so a password
+  changed in Bitwarden is the one that is used.
+* Picking an item for a host with no address fills it in, or asks which
+  address to use when the item has several. When the host's address is not
+  one of the item's, the editor says so and offers to use the item's address
+  or to add the host's address to the item.
+* Bitwarden can be unlocked inside the host editor.
+* DeskVNC can create a Bitwarden item, change an item's user name or
+  password, add the host's address to it, and move a shared DeskVNC login, or
+  a host's own login, into Bitwarden. Nothing is written to Bitwarden unless
+  the button you press names Bitwarden, and a line above the buttons lists
+  what will change. Editing an item keeps its TOTP, passkeys, notes, other
+  fields and other addresses, and puts the old password in the item's
+  password history. Addresses DeskVNC adds use Bitwarden's Host match.
+* An item whose password Bitwarden hides from you can be used to sign in, but
+  DeskVNC does not change, move into or copy it.
+* Items DeskVNC creates carry a hidden field, DeskVNC id, so a create that
+  timed out is found rather than made twice.
+* Preferences, Security, Logins lists every shared login with where it is
+  kept and how many hosts use it. A login can be moved to Bitwarden from
+  there, and a Bitwarden login can be copied into DeskVNC.
+* Select hosts in the Library and choose Sign in with... to give them one
+  login.
+* When a connect asks for a password, Save this login offers to update the
+  shared login or the Bitwarden item, or to save it for this host only. It is
+  saved only after the server accepts it. The prompt has one User name box,
+  like the editor.
+* When a connect cannot read the Bitwarden item, the error offers Edit
+  sign-in, which opens the host's editor, and Type the password this time,
+  which connects again and asks for the password instead.
+* Unlocking or locking a password manager in one window shows in every
+  window.
+
+### Changed
+
+* Bitwarden is reached through its command line client, `bw`, which has to be
+  installed and signed in once with `bw login`. DeskVNC asks for the master
+  password where it is needed and keeps the vault unlocked until the app
+  closes or you lock it under Preferences, Security. The master password is
+  handed to `bw` and is not saved.
+* Saved credentials are called logins. The New Saved Credential dialog and
+  the Credential picker in the host editor are gone; the Sign in section
+  replaces both.
+* Saving a password at the connect prompt no longer quietly stops a host from
+  using its shared login. Choosing "for this host only" does that, and says
+  so.
+* Saved logins that pointed at the same Bitwarden item are merged into one
+  when the library is opened.
+
+### Fixed
+
+* Escape closes only the dialog on top. With the master password dialog open
+  over the host editor, Preferences, a session or its file panel or terminal,
+  one Escape used to close both.
+* Changing a Remote Desktop user name to CORP\alice now really removes a
+  domain saved earlier.
+* An RD Gateway password typed for a host that uses a shared login is saved.
+* Choosing a VNC password-only login after a VeNCrypt one no longer keeps
+  connecting with the old VeNCrypt password.
+* A Bitwarden item in the trash no longer signs in.
+
+### Known limitations
+
+* The toolbar terminal, an SSH tunnel's own login, the WSL list and the phone
+  app do not read password managers; they ask.
+* An agent cannot unlock Bitwarden. A connect it starts while the vault is
+  locked fails and says so.
+* An SSH key login is kept in DeskVNC only, and so is an RD Gateway login.
+* Bitwarden's master password reprompt on an item is not honoured.
+* `bw` does not always say whether you may edit an item that belongs to an
+  organization, or see its password. When it does not, DeskVNC treats the
+  item as read only with its password hidden: it still signs in, but DeskVNC
+  does not change, move into or copy it. Items in your own vault are not
+  affected.
+* Deleting a login kept in Bitwarden cannot copy it onto its hosts; use Copy
+  into DeskVNC first. Nothing in Bitwarden is changed by a delete.
+* If Bitwarden fails to save a password typed at the connect prompt, the
+  message says so and nothing retries it; edit the host to save it.
+* A login moved to Bitwarden from Preferences, Security, Logins goes into My
+  vault or a collection, not a folder. The host editor offers folders.
+* An older DeskVNC opening the same library can add a second saved login for
+  a Bitwarden item that one already points at. This version merges them the
+  next time it opens the library.
+* Hosts cannot yet be added from Bitwarden items.
+* SSH agent sign in takes its user name from the host only.
+
 ## [0.36.14] (2026-12-05)
 
 ### Changed

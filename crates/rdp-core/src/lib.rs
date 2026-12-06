@@ -105,6 +105,9 @@ pub mod session;
 pub mod transport;
 
 pub use error::{ConnectStage, RdpError, Result};
+/// The order an RDP logon's domain is chosen in, for the shell, which does
+/// not depend on `rdp-auth` itself.
+pub use rdp_auth::{logon_account, DomainFrom, LogonAccount};
 pub use session::RdpSession;
 
 use remote_core::{

@@ -13,7 +13,7 @@ import {
   type HostProfile,
   type OsHint,
   type ProtocolKind,
-  type StoredCredentials,
+  type VncSlot,
 } from "./types";
 
 /**
@@ -80,29 +80,14 @@ export function vncTakesUsername(securityPref: string | null, osHint: OsHint): b
 }
 
 /**
- * The `save_password` payload for a VNC host's editor, or `null` when there
- * is nothing to write.
- *
- * Only non-empty fields are sent, the same rule as the RDP and SSH saves: an
- * empty box means "keep what is stored", and the Rust side merges.
- *
- * When the security type signs in with a user name, the password goes in the
- * `vencrypt*` pair beside it. That is the slot the connect path reads first,
- * and the one a post-connect save writes for these methods, so a password
- * typed here replaces the one a prompt saved earlier instead of sitting
- * behind it unused.
+ * Which VNC slot a Save writes the password to, sent as `LoginInput.vncSlot`.
+ * The same rule as the payload below, so the Sign in section and the connect
+ * agree: "account" puts it in the VeNCrypt pair beside the user name,
+ * "password-only" in `vnc_password`. Rust clears the other slot in the same
+ * write, because under Auto a leftover pair would keep connecting with the
+ * old password.
  */
-export function vncCredentialPayload(
-  user: string,
-  password: string,
-  takesUsername: boolean,
-): StoredCredentials | null {
-  const payload: StoredCredentials = {};
-  if (takesUsername) {
-    if (user.trim()) payload.vencryptUser = user.trim();
-    if (password) payload.vencryptPass = password;
-  } else if (password) {
-    payload.vncPassword = password;
-  }
-  return Object.keys(payload).length > 0 ? payload : null;
+export function vncSlot(securityPref: string | null, osHint: OsHint): VncSlot {
+  return vncTakesUsername(securityPref, osHint) ? "account" : "password-only";
 }
+

@@ -56,6 +56,58 @@ pub fn split_qualified_username(raw: &str) -> (String, String) {
     }
 }
 
+/// Where the domain of an RDP logon came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DomainFrom {
+    /// A `DOMAIN\` prefix in the user name.
+    UserName,
+    /// The user name is a user principal name, which carries its own.
+    Principal,
+    /// The domain asked for first: the prompt's or the stored one.
+    Preferred,
+    /// The profile's configured domain.
+    Fallback,
+    /// None: a local account on the remote computer.
+    Nowhere,
+}
+
+/// The account an RDP logon signs in as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogonAccount {
+    pub user: String,
+    pub domain: String,
+    pub from: DomainFrom,
+}
+
+/// The one order for an RDP logon's domain: a `DOMAIN\` prefix in the user
+/// name wins, then `preferred`, then `fallback`. A user principal name is
+/// whole with an empty domain whatever else is set, for the reason
+/// [`split_qualified_username`] gives. Empty strings count as unset. `.\user`
+/// keeps "." here; [`Identity::from_prompt`] normalises it.
+///
+/// The editor and the prompt describe the logon with a copy of this in
+/// `ui/src/lib/credentials.ts`; both are tested against the same table.
+#[must_use]
+pub fn logon_account(
+    user_box: &str,
+    preferred: Option<&str>,
+    fallback: Option<&str>,
+) -> LogonAccount {
+    let (user, prefixed) = split_qualified_username(user_box);
+    let (domain, from) = if !prefixed.is_empty() {
+        (prefixed, DomainFrom::UserName)
+    } else if user.contains('@') {
+        (String::new(), DomainFrom::Principal)
+    } else if let Some(d) = preferred.filter(|d| !d.is_empty()) {
+        (d.to_owned(), DomainFrom::Preferred)
+    } else if let Some(d) = fallback.filter(|d| !d.is_empty()) {
+        (d.to_owned(), DomainFrom::Fallback)
+    } else {
+        (String::new(), DomainFrom::Nowhere)
+    };
+    LogonAccount { user, domain, from }
+}
+
 /// The three forms, resolved once, before any exchange starts.
 ///
 /// The password is `Zeroizing`, so it is overwritten when the `Identity` drops
@@ -148,6 +200,71 @@ mod tests {
             service_principal_name("host.example.com."),
             "TERMSRV/host.example.com"
         );
+    }
+
+    /// The same table is in `ui/src/lib/credentials.test.ts`, for the copy
+    /// the editor and the prompt use to describe the logon.
+    #[test]
+    fn logon_account_vectors() {
+        use DomainFrom::*;
+        // (user box, preferred, fallback) and the account they give.
+        type Case<'a> = (
+            &'a str,
+            Option<&'a str>,
+            Option<&'a str>,
+            &'a str,
+            &'a str,
+            DomainFrom,
+        );
+        let cases: &[Case] = &[
+            (
+                "CORP\\alice",
+                Some("OTHER"),
+                Some("SAVED"),
+                "alice",
+                "CORP",
+                UserName,
+            ),
+            (
+                "alice",
+                Some("CORP"),
+                Some("SAVED"),
+                "alice",
+                "CORP",
+                Preferred,
+            ),
+            ("alice", None, Some("SAVED"), "alice", "SAVED", Fallback),
+            ("alice", Some(""), Some(""), "alice", "", Nowhere),
+            (
+                "alice@corp.example",
+                Some("CORP"),
+                Some("SAVED"),
+                "alice@corp.example",
+                "",
+                Principal,
+            ),
+            (".\\alice", Some("CORP"), None, "alice", ".", UserName),
+            (
+                "DOMAIN\\user@corp",
+                None,
+                None,
+                "user@corp",
+                "DOMAIN",
+                UserName,
+            ),
+            ("CORP\\", None, None, "", "CORP", UserName),
+        ];
+        for (user_box, preferred, fallback, user, domain, from) in cases {
+            assert_eq!(
+                logon_account(user_box, *preferred, *fallback),
+                LogonAccount {
+                    user: (*user).to_owned(),
+                    domain: (*domain).to_owned(),
+                    from: *from,
+                },
+                "{user_box} {preferred:?} {fallback:?}"
+            );
+        }
     }
 
     #[test]

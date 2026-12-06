@@ -400,6 +400,42 @@ impl StoredCredentials {
             _ => false,
         }
     }
+
+    /// True when no field holds anything, `secret` included. A blob that ends
+    /// up like this is deleted rather than saved empty, so an account with
+    /// nothing kept does not read as having a credential.
+    pub fn is_blank(&self) -> bool {
+        // No `..`: a field added later fails to compile here instead of
+        // being counted as blank while it holds a password.
+        let Self {
+            vnc_password,
+            vencrypt_user,
+            vencrypt_pass,
+            ssh_passphrase,
+            rdp_user,
+            rdp_domain,
+            rdp_password,
+            ssh_user,
+            ssh_password,
+            rdg_password,
+            secret,
+        } = self;
+        [
+            vnc_password,
+            vencrypt_user,
+            vencrypt_pass,
+            ssh_passphrase,
+            rdp_user,
+            rdp_domain,
+            rdp_password,
+            ssh_user,
+            ssh_password,
+            rdg_password,
+            secret,
+        ]
+        .iter()
+        .all(|f| f.is_none())
+    }
 }
 
 /// `Some(trimmed)` for a value with content, `None` for empty or absent.

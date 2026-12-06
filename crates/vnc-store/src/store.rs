@@ -8,8 +8,61 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use remote_core::ProtocolKind;
 
 use crate::{
-    now_ts, CertPin, CredentialProfile, Error, Group, HistoryEntry, HostProfile, Result, Tag,
+    now_ts, CertPin, CredentialKind, CredentialProfile, Error, Group, HistoryEntry, HostProfile,
+    Result, Tag, VaultRef,
 };
+
+/// Refusals shared by [`Store::save_credential`] and
+/// [`crate::save_credential_profile`], which the webview shows verbatim
+/// (after the `invalid data: ` prefix).
+pub(crate) const VAULT_NEEDS_ITEM: &str = "a credential kept in a password manager needs an item";
+pub(crate) const VAULT_NOT_A_KEY: &str =
+    "a credential kept in a password manager signs in with a password, not an SSH key";
+/// A sign in names a saved credential that is not there (deleted in
+/// another window, say).
+const CREDENTIAL_GONE: &str = "the saved credential is no longer there; choose another";
+/// The name of a credential row made for an item whose name is blank.
+const VAULT_ITEM_FALLBACK_NAME: &str = "Bitwarden item";
+
+/// What one Save of a host's sign in writes to the database, applied in one
+/// transaction by [`Store::save_sign_in`].
+#[derive(Debug, Clone)]
+pub struct DbSignIn {
+    /// The host row. Its `credential_id` is overwritten from `credential`.
+    pub host: HostProfile,
+    pub credential: DbCredential,
+}
+
+/// The credential half of a [`DbSignIn`].
+#[derive(Debug, Clone)]
+pub enum DbCredential {
+    /// The host keeps its own login: `credential_id` = NULL.
+    HostOwn,
+    /// Leave `credential_id` as the host row already has it in the database.
+    Keep,
+    /// An existing row by id; `Some(edit)` upserts it first (name, user name,
+    /// key path, secret flag; the domain is written NULL).
+    Existing {
+        id: String,
+        edit: Option<CredentialProfile>,
+    },
+    /// A new DeskVNC row, with an id the caller chose.
+    New(CredentialProfile),
+    /// The oldest row naming this item, or a new one with `new_id` named
+    /// after the item that follows its name. A found row gets its display
+    /// caches refreshed from `vault`.
+    Vault { vault: VaultRef, new_id: String },
+}
+
+/// What [`Store::save_sign_in`] wrote.
+#[derive(Debug, Clone)]
+pub struct DbSignInOutcome {
+    /// The host as it is now in the database.
+    pub host: HostProfile,
+    pub credential_id: Option<String>,
+    /// A credential row was created by this save.
+    pub created_credential: bool,
+}
 
 /// Numbered migrations, applied in order. `PRAGMA user_version` records how
 /// many have run; future schema changes append a new entry here.
@@ -169,6 +222,41 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE hosts ADD COLUMN credential_id TEXT;
     CREATE INDEX idx_hosts_credential ON hosts(credential_id);
     "#,
+    // v7, a saved credential can keep its user name and password in a password
+    // manager instead of in DeskVNC. The columns name the item: the provider id,
+    // the item id, and the item's name as it was when picked (display only).
+    // None of them is a secret. NULL for every existing row, which is exactly
+    // what they are: credentials whose secret is in the keychain under
+    // `credential:<id>`. A build older than this one never names these columns in
+    // its upsert, so editing a credential there keeps the link; it reads such a
+    // row as a password credential with no user and no secret, so its hosts ask.
+    r#"
+    ALTER TABLE credentials ADD COLUMN vault_provider  TEXT;
+    ALTER TABLE credentials ADD COLUMN vault_item_id   TEXT;
+    ALTER TABLE credentials ADD COLUMN vault_item_name TEXT;
+    "#,
+    // v8, what DeskVNC last saw of a credential's password manager item, for
+    // display only. Nothing here is a secret and nothing here decides how a
+    // host signs in: the item id does (v7). NULL for every existing row. An
+    // older build never names these columns in its upsert, so it keeps them,
+    // stale at worst; vault_cache_item says which item they describe, so a row
+    // an older build re-pointed shows no stale user name.
+    //
+    // No UNIQUE index on (vault_provider, vault_item_id), although one item
+    // should back one row: an older build opening this library skips the
+    // migrations it does not know and must still be able to INSERT, and it
+    // knows nothing of such a rule. Two rows for one item are merged on open
+    // by `Store::dedupe_vault_credentials` instead. No plain index either:
+    // the table holds a person's saved logins, a handful of rows, and every
+    // lookup compares `lower(trim(...))`, which a column index would not serve.
+    // name_follows_item is nullable for the same older builds; NULL reads as 0.
+    r#"
+    ALTER TABLE credentials ADD COLUMN vault_username    TEXT;
+    ALTER TABLE credentials ADD COLUMN vault_uris        TEXT;    -- JSON array of VaultTarget::to_uri strings, at most 10
+    ALTER TABLE credentials ADD COLUMN vault_seen_at     INTEGER; -- unix seconds
+    ALTER TABLE credentials ADD COLUMN vault_cache_item  TEXT;    -- vault_item_id the three above describe
+    ALTER TABLE credentials ADD COLUMN name_follows_item INTEGER; -- 1: name is refreshed from the item
+    "#,
 ];
 
 /// The canonical form of a host address, for deciding whether two spellings
@@ -217,10 +305,17 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
 
         Self::migrate(&mut conn)?;
-        Ok(Self {
+        let store = Self {
             dir,
             conn: Mutex::new(conn),
-        })
+        };
+        // Rows an older build added for an item another row already names.
+        // A failure leaves them as they are, which still signs in, so it never
+        // fails the open.
+        if let Err(e) = store.dedupe_vault_credentials() {
+            tracing::warn!(error = %e, "could not merge saved credentials that name the same password manager item");
+        }
+        Ok(store)
     }
 
     fn migrate(conn: &mut Connection) -> Result<()> {
@@ -290,76 +385,7 @@ impl Store {
     pub fn save_host(&self, profile: &HostProfile) -> Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let now = now_ts();
-        tx.execute(
-            "INSERT INTO hosts (
-                id, friendly_name, address, port, group_id, os_hint, server_hint,
-                security_pref, quality_pref, color_depth, scaling_mode, keyboard_mode,
-                passthrough, view_only, ssh_tunnel, wol_mac, wol_broadcast, network_id,
-                cert_pin, has_password, thumbnail_at, last_connected, connect_count,
-                created_at, updated_at, protocol, rdp_settings, ssh_settings, mac_session,
-                credential_id
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,
-                       ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)
-             ON CONFLICT(id) DO UPDATE SET
-                friendly_name=excluded.friendly_name, address=excluded.address,
-                port=excluded.port, group_id=excluded.group_id, os_hint=excluded.os_hint,
-                server_hint=excluded.server_hint, security_pref=excluded.security_pref,
-                quality_pref=excluded.quality_pref, color_depth=excluded.color_depth,
-                scaling_mode=excluded.scaling_mode, keyboard_mode=excluded.keyboard_mode,
-                passthrough=excluded.passthrough, view_only=excluded.view_only,
-                ssh_tunnel=excluded.ssh_tunnel, wol_mac=excluded.wol_mac,
-                wol_broadcast=excluded.wol_broadcast, network_id=excluded.network_id,
-                cert_pin=excluded.cert_pin, has_password=excluded.has_password,
-                thumbnail_at=excluded.thumbnail_at, last_connected=excluded.last_connected,
-                connect_count=excluded.connect_count, updated_at=excluded.updated_at,
-                protocol=excluded.protocol, rdp_settings=excluded.rdp_settings,
-                ssh_settings=excluded.ssh_settings, mac_session=excluded.mac_session,
-                credential_id=excluded.credential_id",
-            params![
-                profile.id,
-                profile.friendly_name,
-                profile.address,
-                profile.port,
-                profile.group_id,
-                profile.os_hint,
-                profile.server_hint,
-                profile.security_pref,
-                profile.quality_pref,
-                profile.color_depth,
-                profile.scaling_mode,
-                profile.keyboard_mode,
-                profile.passthrough as i64,
-                profile.view_only as i64,
-                profile.ssh_tunnel,
-                profile.wol_mac,
-                profile.wol_broadcast,
-                profile.network_id,
-                profile.cert_pin,
-                profile.has_password as i64,
-                profile.thumbnail_at,
-                profile.last_connected,
-                profile.connect_count,
-                if profile.created_at > 0 {
-                    profile.created_at
-                } else {
-                    now
-                },
-                now,
-                profile.protocol,
-                profile.rdp_settings,
-                profile.ssh_settings,
-                profile.mac_session,
-                profile.credential_id.as_deref().filter(|id| !id.is_empty()),
-            ],
-        )?;
-        tx.execute("DELETE FROM host_tags WHERE host_id = ?1", [&profile.id])?;
-        for tag_id in &profile.tags {
-            tx.execute(
-                "INSERT OR IGNORE INTO host_tags (host_id, tag_id) VALUES (?1, ?2)",
-                params![profile.id, tag_id],
-            )?;
-        }
+        upsert_host_tx(&tx, profile, now_ts())?;
         tx.commit()?;
         Ok(())
     }
@@ -522,39 +548,366 @@ impl Store {
     }
 
     /// Upserts a saved credential. `created_at` is kept on update.
+    ///
+    /// A credential kept in a password manager (`vault` set) must be a
+    /// password credential naming an item, and is written with no user name,
+    /// domain, key path or secret flag of its own whatever the caller sent:
+    /// all of that comes from the vault at connect.
     pub fn save_credential(&self, c: &CredentialProfile) -> Result<()> {
-        if c.name.trim().is_empty() {
-            return Err(Error::InvalidData("a saved credential needs a name".into()));
-        }
-        if c.credential_kind().is_none() {
-            return Err(Error::InvalidData(format!(
-                "unknown credential kind: {}",
-                c.kind
-            )));
+        check_credential(c)?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        upsert_credential_tx(&tx, c, now_ts())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The oldest credential row that names this item, if any. Oldest is
+    /// (coalesce(created_at, 0), rowid): the row hosts most likely point at.
+    pub fn find_vault_credential(
+        &self,
+        provider: &str,
+        item_id: &str,
+    ) -> Result<Option<CredentialProfile>> {
+        let conn = self.conn.lock();
+        let Some(id) = find_vault_credential_id(&conn, provider, item_id)? else {
+            return Ok(None);
+        };
+        Ok(conn
+            .query_row(
+                "SELECT * FROM credentials WHERE id = ?1",
+                [id],
+                credential_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Writes what one Save of a host's sign in changes in the database: the
+    /// credential row (found, created or edited) and then the host pointing
+    /// at it, in one transaction, so a failure leaves neither.
+    pub fn save_sign_in(&self, plan: &DbSignIn) -> Result<DbSignInOutcome> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let now = now_ts();
+        let mut created_credential = false;
+        let credential_id = match &plan.credential {
+            DbCredential::HostOwn => None,
+            DbCredential::Keep => tx
+                .query_row(
+                    "SELECT credential_id FROM hosts WHERE id = ?1",
+                    [&plan.host.id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+                .filter(|id| !id.is_empty()),
+            DbCredential::Existing { id, edit } => {
+                if let Some(edit) = edit {
+                    if edit.id != *id {
+                        return Err(Error::InvalidData(
+                            "the credential edited is not the one the host names".into(),
+                        ));
+                    }
+                    check_credential(edit)?;
+                    let existing = tx
+                        .query_row(
+                            "SELECT * FROM credentials WHERE id = ?1",
+                            [id],
+                            credential_from_row,
+                        )
+                        .optional()?
+                        .ok_or_else(|| Error::InvalidData(CREDENTIAL_GONE.into()))?;
+                    // The domain is the caller's: an edit that sets the user
+                    // name sends it whole (`CORP\alice`) with no domain, and
+                    // one that keeps the user name keeps the legacy domain
+                    // beside it, which forcing NULL here would drop.
+                    let row = CredentialProfile {
+                        created_at: existing.created_at,
+                        ..edit.clone()
+                    };
+                    upsert_credential_tx(&tx, &row, now)?;
+                } else if !credential_exists(&tx, id)? {
+                    return Err(Error::InvalidData(CREDENTIAL_GONE.into()));
+                }
+                Some(id.clone())
+            }
+            DbCredential::New(c) => {
+                check_credential(c)?;
+                if credential_exists(&tx, &c.id)? {
+                    return Err(Error::InvalidData(
+                        "a new saved credential needs an id of its own".into(),
+                    ));
+                }
+                upsert_credential_tx(&tx, c, now)?;
+                created_credential = true;
+                Some(c.id.clone())
+            }
+            DbCredential::Vault { vault, new_id } => {
+                if vault.provider.trim().is_empty() || vault.item_id.trim().is_empty() {
+                    return Err(Error::InvalidData(VAULT_NEEDS_ITEM.into()));
+                }
+                let item_name = vault
+                    .item_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty());
+                match find_vault_credential_id(&tx, &vault.provider, &vault.item_id)? {
+                    Some(id) => {
+                        write_vault_cache(&tx, &id, vault, item_name, now, true)?;
+                        Some(id)
+                    }
+                    None => {
+                        let row = CredentialProfile {
+                            id: new_id.clone(),
+                            name: item_name.unwrap_or(VAULT_ITEM_FALLBACK_NAME).to_string(),
+                            kind: CredentialKind::Password.as_str().to_string(),
+                            vault: Some(vault.clone()),
+                            name_follows_item: true,
+                            created_at: now,
+                            ..CredentialProfile::default()
+                        };
+                        check_credential(&row)?;
+                        if credential_exists(&tx, &row.id)? {
+                            return Err(Error::InvalidData(
+                                "a new saved credential needs an id of its own".into(),
+                            ));
+                        }
+                        upsert_credential_tx(&tx, &row, now)?;
+                        created_credential = true;
+                        Some(row.id)
+                    }
+                }
+            }
+        };
+        let mut host = plan.host.clone();
+        host.credential_id = credential_id.clone();
+        upsert_host_tx(&tx, &host, now)?;
+        let mut written = tx.query_row(
+            "SELECT * FROM hosts WHERE id = ?1",
+            [&host.id],
+            host_from_row,
+        )?;
+        written.tags = host_tag_ids(&tx, &host.id)?;
+        tx.commit()?;
+        Ok(DbSignInOutcome {
+            host: written,
+            credential_id,
+            created_credential,
+        })
+    }
+
+    /// Point every listed host at `credential_id` (None or empty: their own
+    /// login) in one transaction. Returns the ids actually changed, in the
+    /// order given. Unknown host ids are skipped; a credential that does not
+    /// exist changes nothing.
+    pub fn assign_credential(
+        &self,
+        host_ids: &[String],
+        credential_id: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let credential_id = credential_id.filter(|id| !id.is_empty());
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        if let Some(id) = credential_id {
+            if !credential_exists(&tx, id)? {
+                return Err(Error::InvalidData(CREDENTIAL_GONE.into()));
+            }
         }
         let now = now_ts();
+        let mut changed = Vec::new();
+        for host_id in host_ids {
+            let n = tx.execute(
+                "UPDATE hosts SET credential_id = ?1, updated_at = ?2
+                  WHERE id = ?3 AND coalesce(credential_id, '') <> coalesce(?1, '')",
+                params![credential_id, now, host_id],
+            )?;
+            if n > 0 && !changed.contains(host_id) {
+                changed.push(host_id.clone());
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Refresh a vault row's display caches after a describe. Writes nothing
+    /// when the row no longer names `item_id` (it was re-pointed meanwhile).
+    /// Returns true when anything shown changed; the time seen alone does not
+    /// count.
+    pub fn update_vault_cache(
+        &self,
+        credential_id: &str,
+        item_id: &str,
+        username: Option<&str>,
+        uris: &[String],
+        item_name: Option<&str>,
+        seen_at: i64,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let Some(row) = tx
+            .query_row(
+                "SELECT * FROM credentials WHERE id = ?1",
+                [credential_id],
+                credential_from_row,
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let Some(old) = row.vault.as_ref() else {
+            return Ok(false);
+        };
+        if !old.item_id.trim().eq_ignore_ascii_case(item_id.trim()) {
+            return Ok(false);
+        }
+        let item_name = item_name.map(str::trim).filter(|n| !n.is_empty());
+        let fresh = VaultRef {
+            provider: old.provider.clone(),
+            item_id: old.item_id.clone(),
+            item_name: item_name.map(str::to_string).or(old.item_name.clone()),
+            username: username.map(str::to_string),
+            uris: uris.to_vec(),
+            seen_at: Some(seen_at),
+        };
+        let fresh_username = filled(fresh.username.as_deref());
+        let fresh_uris = crate::providers::sanitize_uris(&fresh.uris);
+        let new_name = match item_name {
+            Some(n) if row.name_follows_item => n.to_string(),
+            _ => row.name.clone(),
+        };
+        let changed = old.username.as_deref() != fresh_username.as_deref()
+            || old.uris != fresh_uris
+            || old.item_name != fresh.item_name
+            || row.name != new_name;
+        if changed {
+            let now = now_ts();
+            write_vault_cache(&tx, &row.id, &fresh, item_name, now, false)?;
+        } else {
+            tx.execute(
+                "UPDATE credentials SET vault_seen_at = ?1 WHERE id = ?2",
+                params![seen_at, row.id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Turn a DeskVNC row into a vault row in place (same id), or back. Used
+    /// by move and copy, which change where the password is kept without
+    /// re-pointing any host.
+    ///
+    /// Into a vault the row keeps no user name, domain, key path or secret
+    /// flag of its own (as [`Store::save_credential`] writes it), and
+    /// `username` is only the display cache when `vault` carries none. Back
+    /// to DeskVNC it takes `username` and `has_secret`, and drops every vault
+    /// column.
+    pub fn set_credential_vault(
+        &self,
+        credential_id: &str,
+        vault: Option<&VaultRef>,
+        username: Option<&str>,
+        has_secret: bool,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut row = tx
+            .query_row(
+                "SELECT * FROM credentials WHERE id = ?1",
+                [credential_id],
+                credential_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| Error::InvalidData(CREDENTIAL_GONE.into()))?;
+        match vault {
+            Some(v) => {
+                let mut v = v.clone();
+                if filled(v.username.as_deref()).is_none() {
+                    v.username = username.map(str::to_string);
+                }
+                row.vault = Some(v);
+            }
+            None => {
+                row.vault = None;
+                row.username = filled(username);
+                row.has_secret = has_secret;
+                row.name_follows_item = false;
+            }
+        }
+        row.domain = None;
+        check_credential(&row)?;
+        upsert_credential_tx(&tx, &row, now_ts())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Sets a host's "has its own password" flag alone, for a write that
+    /// changed the keychain and nothing else of the host.
+    pub fn set_has_password(&self, host_id: &str, has: bool) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO credentials (id, name, kind, username, domain, key_path, has_secret,
-                                      created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(id) DO UPDATE SET
-                name=excluded.name, kind=excluded.kind, username=excluded.username,
-                domain=excluded.domain, key_path=excluded.key_path,
-                has_secret=excluded.has_secret, updated_at=excluded.updated_at",
-            params![
-                c.id,
-                c.name.trim(),
-                c.kind,
-                c.username,
-                c.domain,
-                c.key_path,
-                c.has_secret as i64,
-                if c.created_at > 0 { c.created_at } else { now },
-                now,
-            ],
+            "UPDATE hosts SET has_password = ?1, updated_at = ?2 WHERE id = ?3",
+            params![has as i64, now_ts(), host_id],
         )?;
         Ok(())
+    }
+
+    /// Merges credential rows that name the same password manager item into
+    /// the oldest of them, re-pointing their hosts, and returns how many rows
+    /// went. An older build cannot know that one item should back one row
+    /// (there is no UNIQUE index, see migration v8), so it can add a second;
+    /// this runs on every open and changes nothing when there is none.
+    ///
+    /// No keychain work: a vault row has no `credential:<id>` secret
+    /// ([`crate::save_credential_profile`] removes it on the way in), and a
+    /// stray one is orphaned already and harmless.
+    pub fn dedupe_vault_credentials(&self) -> Result<usize> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let rows = {
+            let mut stmt = tx.prepare(
+                "SELECT id, lower(trim(vault_provider)), lower(trim(vault_item_id))
+                   FROM credentials
+                  WHERE kind = 'password'
+                    AND trim(coalesce(vault_provider, '')) <> ''
+                    AND trim(coalesce(vault_item_id, '')) <> ''
+                  ORDER BY 2, 3, coalesce(created_at, 0), rowid",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let now = now_ts();
+        let mut merged = 0usize;
+        let mut keeper: Option<(String, String, String)> = None;
+        for (id, provider, item) in rows {
+            match &keeper {
+                Some((keep_id, p, i)) if *p == provider && *i == item => {
+                    tx.execute(
+                        "UPDATE hosts SET credential_id = ?1, updated_at = ?2
+                          WHERE credential_id = ?3",
+                        params![keep_id, now, id],
+                    )?;
+                    tx.execute("DELETE FROM credentials WHERE id = ?1", [&id])?;
+                    merged += 1;
+                }
+                _ => keeper = Some((id, provider, item)),
+            }
+        }
+        tx.commit()?;
+        if merged > 0 {
+            tracing::info!(
+                merged,
+                "merged saved credentials that named the same password manager item"
+            );
+        }
+        Ok(merged)
     }
 
     /// The hosts that sign in with this credential, as `(id, friendly name)`
@@ -1088,6 +1441,264 @@ impl Store {
     }
 }
 
+/// What a saved credential row must be before it is written, for
+/// [`Store::save_credential`] and the sign in transaction alike.
+fn check_credential(c: &CredentialProfile) -> Result<()> {
+    if c.name.trim().is_empty() {
+        return Err(Error::InvalidData("a saved credential needs a name".into()));
+    }
+    if c.credential_kind().is_none() {
+        return Err(Error::InvalidData(format!(
+            "unknown credential kind: {}",
+            c.kind
+        )));
+    }
+    if let Some(v) = &c.vault {
+        if v.provider.trim().is_empty() || v.item_id.trim().is_empty() {
+            return Err(Error::InvalidData(VAULT_NEEDS_ITEM.into()));
+        }
+        if c.credential_kind() != Some(CredentialKind::Password) {
+            return Err(Error::InvalidData(VAULT_NOT_A_KEY.into()));
+        }
+    }
+    Ok(())
+}
+
+fn filled(v: Option<&str>) -> Option<String> {
+    v.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn credential_exists(conn: &Connection, id: &str) -> Result<bool> {
+    Ok(conn
+        .query_row("SELECT 1 FROM credentials WHERE id = ?1", [id], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+/// The id of the oldest password row naming this item. Compared through
+/// `lower(trim())` on both sides, as the dedupe pass groups them.
+fn find_vault_credential_id(
+    conn: &Connection,
+    provider: &str,
+    item_id: &str,
+) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM credentials
+              WHERE kind = 'password'
+                AND lower(trim(vault_provider)) = lower(trim(?1))
+                AND lower(trim(vault_item_id))  = lower(trim(?2))
+              ORDER BY coalesce(created_at, 0), rowid
+              LIMIT 1",
+            params![provider, item_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Writes a found vault row's display caches from `vault`, and its name
+/// from `item_name` when the name follows the item.
+///
+/// With `keep_unknown`, a `vault` that carries no user name, URIs or time seen
+/// (a caller that did not read the item) leaves the cached ones as they are.
+fn write_vault_cache(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    vault: &VaultRef,
+    item_name: Option<&str>,
+    now: i64,
+    keep_unknown: bool,
+) -> Result<()> {
+    if keep_unknown
+        && filled(vault.username.as_deref()).is_none()
+        && vault.uris.is_empty()
+        && vault.seen_at.is_none()
+    {
+        tx.execute(
+            "UPDATE credentials SET
+                vault_item_name = coalesce(?1, vault_item_name),
+                name = CASE WHEN coalesce(name_follows_item, 0) <> 0 AND ?1 IS NOT NULL
+                            THEN ?1 ELSE name END,
+                updated_at = ?2
+              WHERE id = ?3",
+            params![item_name, now, id],
+        )?;
+        return Ok(());
+    }
+    let uris = serde_json::to_string(&crate::providers::sanitize_uris(&vault.uris))?;
+    tx.execute(
+        "UPDATE credentials SET
+            vault_username = ?1, vault_uris = ?2, vault_seen_at = ?3,
+            vault_cache_item = vault_item_id,
+            vault_item_name = coalesce(?4, vault_item_name),
+            name = CASE WHEN coalesce(name_follows_item, 0) <> 0 AND ?4 IS NOT NULL
+                        THEN ?4 ELSE name END,
+            updated_at = ?5
+          WHERE id = ?6",
+        params![
+            filled(vault.username.as_deref()),
+            uris,
+            vault.seen_at,
+            item_name,
+            now,
+            id
+        ],
+    )?;
+    Ok(())
+}
+
+/// The credential upsert of [`Store::save_credential`], inside the caller's
+/// transaction. `created_at` is kept on update.
+///
+/// A credential kept in a password manager is written with no user name,
+/// domain, key path or secret flag of its own whatever the caller sent: all
+/// of that comes from the vault at connect. Its display caches are written
+/// from `c.vault`, the URIs re-rendered through `VaultTarget::to_uri`; a
+/// DeskVNC row gets NULL in every cache column.
+fn upsert_credential_tx(
+    tx: &rusqlite::Transaction<'_>,
+    c: &CredentialProfile,
+    now: i64,
+) -> Result<()> {
+    let vault = c.vault.as_ref();
+    let in_vault = vault.is_some();
+    let uris = match vault {
+        Some(v) => Some(serde_json::to_string(&crate::providers::sanitize_uris(
+            &v.uris,
+        ))?),
+        None => None,
+    };
+    tx.execute(
+        "INSERT INTO credentials (id, name, kind, username, domain, key_path, has_secret,
+                                  created_at, updated_at,
+                                  vault_provider, vault_item_id, vault_item_name,
+                                  vault_username, vault_uris, vault_seen_at, vault_cache_item,
+                                  name_follows_item)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+         ON CONFLICT(id) DO UPDATE SET
+            name=excluded.name, kind=excluded.kind, username=excluded.username,
+            domain=excluded.domain, key_path=excluded.key_path,
+            has_secret=excluded.has_secret, updated_at=excluded.updated_at,
+            vault_provider=excluded.vault_provider,
+            vault_item_id=excluded.vault_item_id,
+            vault_item_name=excluded.vault_item_name,
+            vault_username=excluded.vault_username,
+            vault_uris=excluded.vault_uris,
+            vault_seen_at=excluded.vault_seen_at,
+            vault_cache_item=excluded.vault_cache_item,
+            name_follows_item=excluded.name_follows_item",
+        params![
+            c.id,
+            c.name.trim(),
+            c.kind,
+            if in_vault {
+                None
+            } else {
+                c.username.as_deref()
+            },
+            if in_vault { None } else { c.domain.as_deref() },
+            if in_vault {
+                None
+            } else {
+                c.key_path.as_deref()
+            },
+            (c.has_secret && !in_vault) as i64,
+            if c.created_at > 0 { c.created_at } else { now },
+            now,
+            vault.map(|v| v.provider.trim()),
+            vault.map(|v| v.item_id.trim()),
+            vault
+                .and_then(|v| v.item_name.as_deref())
+                .map(str::trim)
+                .filter(|n| !n.is_empty()),
+            vault.and_then(|v| filled(v.username.as_deref())),
+            uris,
+            vault.and_then(|v| v.seen_at),
+            vault.map(|v| v.item_id.trim()),
+            c.name_follows_item as i64,
+        ],
+    )?;
+    Ok(())
+}
+
+/// The host upsert and tag rewrite of [`Store::save_host`], inside the
+/// caller's transaction, so a sign in save writes the host and its
+/// credential row together or not at all.
+fn upsert_host_tx(tx: &rusqlite::Transaction<'_>, profile: &HostProfile, now: i64) -> Result<()> {
+    tx.execute(
+        "INSERT INTO hosts (
+            id, friendly_name, address, port, group_id, os_hint, server_hint,
+            security_pref, quality_pref, color_depth, scaling_mode, keyboard_mode,
+            passthrough, view_only, ssh_tunnel, wol_mac, wol_broadcast, network_id,
+            cert_pin, has_password, thumbnail_at, last_connected, connect_count,
+            created_at, updated_at, protocol, rdp_settings, ssh_settings, mac_session,
+            credential_id
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,
+                   ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)
+         ON CONFLICT(id) DO UPDATE SET
+            friendly_name=excluded.friendly_name, address=excluded.address,
+            port=excluded.port, group_id=excluded.group_id, os_hint=excluded.os_hint,
+            server_hint=excluded.server_hint, security_pref=excluded.security_pref,
+            quality_pref=excluded.quality_pref, color_depth=excluded.color_depth,
+            scaling_mode=excluded.scaling_mode, keyboard_mode=excluded.keyboard_mode,
+            passthrough=excluded.passthrough, view_only=excluded.view_only,
+            ssh_tunnel=excluded.ssh_tunnel, wol_mac=excluded.wol_mac,
+            wol_broadcast=excluded.wol_broadcast, network_id=excluded.network_id,
+            cert_pin=excluded.cert_pin, has_password=excluded.has_password,
+            thumbnail_at=excluded.thumbnail_at, last_connected=excluded.last_connected,
+            connect_count=excluded.connect_count, updated_at=excluded.updated_at,
+            protocol=excluded.protocol, rdp_settings=excluded.rdp_settings,
+            ssh_settings=excluded.ssh_settings, mac_session=excluded.mac_session,
+            credential_id=excluded.credential_id",
+        params![
+            profile.id,
+            profile.friendly_name,
+            profile.address,
+            profile.port,
+            profile.group_id,
+            profile.os_hint,
+            profile.server_hint,
+            profile.security_pref,
+            profile.quality_pref,
+            profile.color_depth,
+            profile.scaling_mode,
+            profile.keyboard_mode,
+            profile.passthrough as i64,
+            profile.view_only as i64,
+            profile.ssh_tunnel,
+            profile.wol_mac,
+            profile.wol_broadcast,
+            profile.network_id,
+            profile.cert_pin,
+            profile.has_password as i64,
+            profile.thumbnail_at,
+            profile.last_connected,
+            profile.connect_count,
+            if profile.created_at > 0 {
+                profile.created_at
+            } else {
+                now
+            },
+            now,
+            profile.protocol,
+            profile.rdp_settings,
+            profile.ssh_settings,
+            profile.mac_session,
+            profile.credential_id.as_deref().filter(|id| !id.is_empty()),
+        ],
+    )?;
+    tx.execute("DELETE FROM host_tags WHERE host_id = ?1", [&profile.id])?;
+    for tag_id in &profile.tags {
+        tx.execute(
+            "INSERT OR IGNORE INTO host_tags (host_id, tag_id) VALUES (?1, ?2)",
+            params![profile.id, tag_id],
+        )?;
+    }
+    Ok(())
+}
+
 fn host_tag_ids(conn: &Connection, host_id: &str) -> Result<Vec<String>> {
     let mut stmt =
         conn.prepare("SELECT tag_id FROM host_tags WHERE host_id = ?1 ORDER BY tag_id")?;
@@ -1164,17 +1775,89 @@ fn host_from_row(row: &Row<'_>) -> rusqlite::Result<HostProfile> {
 }
 
 fn credential_from_row(row: &Row<'_>) -> rusqlite::Result<CredentialProfile> {
+    let kind: String = row.get("kind")?;
+    // Only a password credential can be kept in a vault. An older build edits
+    // these rows without knowing the vault columns, so it can turn one into an
+    // SSH key and leave them filled in. Such a row signs in with its key
+    // (`linked_vault_item`), and reading it as a key and nothing else keeps
+    // the webview from labelling it as a vault credential, or turning it back
+    // into one on the next save.
+    let vault = match crate::CredentialKind::parse(&kind) {
+        Some(crate::CredentialKind::Password) => vault_from_row(row)?,
+        _ => None,
+    };
     Ok(CredentialProfile {
         id: row.get("id")?,
         name: row.get("name")?,
-        kind: row.get("kind")?,
+        kind,
         username: row.get("username")?,
         domain: row.get("domain")?,
         key_path: row.get("key_path")?,
         has_secret: row.get::<_, Option<i64>>("has_secret")?.unwrap_or(0) != 0,
+        vault,
+        name_follows_item: row
+            .get::<_, Option<i64>>("name_follows_item")
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+            != 0,
         created_at: row.get::<_, Option<i64>>("created_at")?.unwrap_or(0),
         updated_at: row.get::<_, Option<i64>>("updated_at")?.unwrap_or(0),
     })
+}
+
+/// The password manager item a credential row names, only when both the
+/// provider and the item id are there. A half-written row (one of them blank)
+/// reads as a DeskVNC credential, which has no secret, so its hosts ask.
+fn vault_from_row(row: &Row<'_>) -> rusqlite::Result<Option<VaultRef>> {
+    let text = |col: &str| -> rusqlite::Result<Option<String>> {
+        Ok(row
+            .get::<_, Option<String>>(col)?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()))
+    };
+    let (Some(provider), Some(item_id)) = (text("vault_provider")?, text("vault_item_id")?) else {
+        return Ok(None);
+    };
+    // The v8 caches are read leniently: they are display only, so a column
+    // that is missing or holds something odd reads as empty rather than
+    // failing the row. They describe the item named in vault_cache_item, which
+    // an older build that re-pointed the row did not update.
+    let cache_text = |col: &str| -> Option<String> {
+        row.get::<_, Option<String>>(col)
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let current = cache_text("vault_cache_item").is_some_and(|c| c.eq_ignore_ascii_case(&item_id));
+    let (username, uris, seen_at) = if current {
+        let uris = match cache_text("vault_uris") {
+            Some(json) => match serde_json::from_str::<Vec<String>>(&json) {
+                Ok(uris) => uris,
+                Err(e) => {
+                    tracing::debug!(error = %e, "ignoring a saved credential's unreadable URI cache");
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        (
+            cache_text("vault_username"),
+            uris,
+            row.get::<_, Option<i64>>("vault_seen_at").ok().flatten(),
+        )
+    } else {
+        (None, Vec::new(), None)
+    };
+    Ok(Some(VaultRef {
+        provider,
+        item_id,
+        item_name: text("vault_item_name")?,
+        username,
+        uris,
+        seen_at,
+    }))
 }
 
 #[cfg(test)]
@@ -1251,6 +1934,14 @@ mod tests {
                 ("hosts", "ssh_settings"),
                 ("hosts", "mac_session"),
                 ("hosts", "credential_id"),
+                ("credentials", "vault_provider"),
+                ("credentials", "vault_item_id"),
+                ("credentials", "vault_item_name"),
+                ("credentials", "vault_username"),
+                ("credentials", "vault_uris"),
+                ("credentials", "vault_seen_at"),
+                ("credentials", "vault_cache_item"),
+                ("credentials", "name_follows_item"),
                 ("history", "protocol"),
             ] {
                 let found: i64 = conn
@@ -2136,7 +2827,9 @@ mod tests {
         );
         // Bump deliberately when a migration is added, so that adding one
         // is a decision recorded here rather than a silent schema drift.
-        assert_eq!(MIGRATIONS.len(), 6);
+        // 7: `credentials.vault_*`, a saved credential kept in a password
+        // manager. 8: what was last seen of that item, for display.
+        assert_eq!(MIGRATIONS.len(), 8);
 
         let got = store
             .get_host("host-uuid-1")
@@ -2262,6 +2955,27 @@ mod tests {
             Some("shared-credential-secret-sentinel"),
         )
         .unwrap();
+        // A credential kept in a password manager: its item id is in the row,
+        // and a secret sent with it is refused rather than stored anywhere.
+        let vault_item_id = "0e9a1c2e-1111-4222-8333-444455556666";
+        let in_vault = crate::CredentialProfile {
+            name: "Front desk".into(),
+            vault: Some(crate::VaultRef {
+                provider: "bitwarden".into(),
+                item_id: vault_item_id.into(),
+                item_name: Some("Front desk".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(crate::save_credential_profile(
+            &store,
+            &creds,
+            &in_vault,
+            Some("vault-credential-secret-sentinel")
+        )
+        .is_err());
+        crate::save_credential_profile(&store, &creds, &in_vault, None).unwrap();
 
         store.checkpoint().unwrap();
         let mut blob = Vec::new();
@@ -2292,6 +3006,13 @@ mod tests {
         let _ = secret;
         let needle = b"shared-credential-secret-sentinel";
         assert!(!blob.windows(needle.len()).any(|w| w == needle));
+        let needle = b"vault-credential-secret-sentinel";
+        assert!(!blob.windows(needle.len()).any(|w| w == needle));
+        assert!(
+            blob.windows(vault_item_id.len())
+                .any(|w| w == vault_item_id.as_bytes()),
+            "the vault credential's item id is in the row"
+        );
         assert!(
             blob.windows(b"shared-user".len())
                 .any(|w| w == b"shared-user"),
@@ -2367,5 +3088,719 @@ mod tests {
             store.get_host("ssh-1").unwrap().unwrap().credential_id,
             None
         );
+    }
+
+    /// A database written by a build with saved credentials is at
+    /// `user_version = 6`. Opening it adds the password manager columns and
+    /// leaves every saved credential in DeskVNC, with its secret flag, and
+    /// every host linked to it as it was.
+    #[test]
+    fn migrating_a_v6_database_keeps_every_saved_credential_in_deskvnc() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("deskvnc.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            for sql in &MIGRATIONS[..6] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.execute(
+                "INSERT INTO credentials (id, name, kind, username, has_secret)
+                 VALUES ('cred-1', 'Office admin', 'password', 'admin', 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO hosts (id, friendly_name, address, port, has_password, protocol,
+                                    credential_id, created_at, updated_at)
+                 VALUES ('rdp-1', 'Front desk', 'desk.example.com', 3389, 0, 'rdp',
+                         'cred-1', 1000, 1001)",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 6i64).unwrap();
+        }
+
+        let store = Store::open(Some(dir.path().to_path_buf())).unwrap();
+        assert_eq!(
+            store
+                .conn
+                .lock()
+                .query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap() as usize,
+            MIGRATIONS.len()
+        );
+        let got = store.get_host("rdp-1").unwrap().unwrap();
+        assert_eq!(
+            got.credential_id.as_deref(),
+            Some("cred-1"),
+            "the saved credential link survives"
+        );
+        assert_eq!(got.created_at, 1000);
+        let cred = store.get_credential("cred-1").unwrap().unwrap();
+        assert!(cred.has_secret, "its password is still DeskVNC's");
+        assert_eq!(cred.username.as_deref(), Some("admin"));
+        assert_eq!(cred.vault, None, "no old credential moves to a vault");
+    }
+
+    fn vault_ref() -> crate::VaultRef {
+        crate::VaultRef {
+            provider: "bitwarden".into(),
+            item_id: "0e9a1c2e-1111-4222-8333-444455556666".into(),
+            item_name: Some("Front desk".into()),
+            ..Default::default()
+        }
+    }
+
+    /// The item a credential is kept in is stored and read back, with no user
+    /// name, domain or secret flag of its own whatever was sent, and going
+    /// back to DeskVNC clears all three columns.
+    #[test]
+    fn a_vault_credential_round_trips_and_switching_back_clears_it() {
+        let (_dir, store) = temp_store();
+        let mut cred = crate::CredentialProfile {
+            name: "Front desk".into(),
+            username: Some("ignored".into()),
+            domain: Some("IGNORED".into()),
+            key_path: Some("/ignored".into()),
+            has_secret: true,
+            vault: Some(crate::VaultRef {
+                provider: " bitwarden ".into(),
+                item_name: Some("  ".into()),
+                ..vault_ref()
+            }),
+            ..Default::default()
+        };
+        store.save_credential(&cred).unwrap();
+        let got = store.get_credential(&cred.id).unwrap().unwrap();
+        assert_eq!(
+            got.vault,
+            Some(crate::VaultRef {
+                item_name: None,
+                ..vault_ref()
+            }),
+            "trimmed, and a blank name is no name"
+        );
+        assert_eq!(got.username, None);
+        assert_eq!(got.domain, None);
+        assert_eq!(got.key_path, None);
+        assert!(!got.has_secret);
+
+        cred.vault = Some(vault_ref());
+        store.save_credential(&cred).unwrap();
+        assert_eq!(
+            store.get_credential(&cred.id).unwrap().unwrap().vault,
+            Some(vault_ref())
+        );
+
+        cred.vault = None;
+        cred.username = Some("admin".into());
+        cred.has_secret = false;
+        store.save_credential(&cred).unwrap();
+        let back = store.get_credential(&cred.id).unwrap().unwrap();
+        assert_eq!(back.vault, None);
+        assert_eq!(back.username.as_deref(), Some("admin"));
+        let columns: (Option<String>, Option<String>, Option<String>) = store
+            .conn
+            .lock()
+            .query_row(
+                "SELECT vault_provider, vault_item_id, vault_item_name FROM credentials
+                 WHERE id = ?1",
+                [&cred.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(columns, (None, None, None));
+    }
+
+    /// A row with only one of provider and item id (a hand edit, or a write
+    /// cut short) is not a vault credential: it reads as a DeskVNC one, which
+    /// has no secret, so its hosts ask rather than sign in as someone.
+    #[test]
+    fn a_half_written_vault_row_reads_as_deskvnc() {
+        let (_dir, store) = temp_store();
+        for (n, (provider, item)) in [
+            (Some("bitwarden"), None),
+            (None, Some("item-1")),
+            (Some("bitwarden"), Some("  ")),
+            (Some(" "), Some("item-1")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("half-{n}");
+            store
+                .conn
+                .lock()
+                .execute(
+                    "INSERT INTO credentials (id, name, kind, has_secret, vault_provider,
+                                              vault_item_id, vault_item_name)
+                     VALUES (?1, 'Half', 'password', 0, ?2, ?3, 'Item')",
+                    params![id, provider, item],
+                )
+                .unwrap();
+            let got = store.get_credential(&id).unwrap().unwrap();
+            assert_eq!(got.vault, None, "{provider:?} {item:?}");
+            assert!(!got.has_secret);
+        }
+        assert_eq!(store.list_credentials().unwrap().len(), 4);
+    }
+
+    /// What an older build leaves when it turns a vault credential into an SSH
+    /// key: it does not know the vault columns, so they stay filled in.
+    #[test]
+    fn a_key_row_with_vault_columns_left_over_reads_as_a_key() {
+        let (_dir, store) = temp_store();
+        store
+            .conn
+            .lock()
+            .execute(
+                "INSERT INTO credentials (id, name, kind, key_path, has_secret, vault_provider,
+                                          vault_item_id, vault_item_name)
+                 VALUES ('was-vault', 'Front desk', 'ssh-key', 'C:/keys/id_ed25519', 1,
+                         'bitwarden', 'item-1', 'Front desk')",
+                [],
+            )
+            .unwrap();
+        let got = store.get_credential("was-vault").unwrap().unwrap();
+        assert_eq!(got.vault, None);
+        assert_eq!(got.kind, "ssh-key");
+        assert_eq!(got.key_path.as_deref(), Some("C:/keys/id_ed25519"));
+        assert!(got.has_secret);
+    }
+
+    #[test]
+    fn save_credential_refuses_a_key_or_an_empty_item_in_a_vault() {
+        let (_dir, store) = temp_store();
+        let key = crate::CredentialProfile {
+            name: "Lab key".into(),
+            kind: "ssh-key".into(),
+            vault: Some(vault_ref()),
+            ..Default::default()
+        };
+        let err = store.save_credential(&key).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "invalid data: a credential kept in a password manager signs in with a password, not an SSH key"
+        );
+        for (provider, item_id) in [("", "item-1"), ("bitwarden", " ")] {
+            let empty = crate::CredentialProfile {
+                name: "Front desk".into(),
+                vault: Some(crate::VaultRef {
+                    provider: provider.into(),
+                    item_id: item_id.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let err = store.save_credential(&empty).unwrap_err().to_string();
+            assert_eq!(
+                err,
+                "invalid data: a credential kept in a password manager needs an item"
+            );
+        }
+        assert!(store.list_credentials().unwrap().is_empty());
+    }
+
+    /// A v7 library, as an older build leaves it: every migration up to v7
+    /// applied and nothing after.
+    fn v7_store_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open(dir.path().join("deskvnc.db")).unwrap();
+        for sql in &MIGRATIONS[..7] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 7i64).unwrap();
+        dir
+    }
+
+    /// The INSERT a v7 build makes for a credential kept in a vault: it knows
+    /// the v7 columns and nothing of v8.
+    fn insert_v7_vault_row(conn: &Connection, id: &str, provider: &str, item: &str, created: i64) {
+        conn.execute(
+            "INSERT INTO credentials (id, name, kind, has_secret, created_at, updated_at,
+                                      vault_provider, vault_item_id, vault_item_name)
+             VALUES (?1, ?1, 'password', 0, ?2, ?2, ?3, ?4, 'Front desk')",
+            params![id, created, provider, item],
+        )
+        .unwrap();
+    }
+
+    fn host_on(store: &Store, id: &str, credential_id: Option<&str>) {
+        let mut host = sample_host(id, &format!("{id}.example"));
+        host.id = id.into();
+        host.credential_id = credential_id.map(str::to_string);
+        store.save_host(&host).unwrap();
+    }
+
+    fn credential_ids(store: &Store) -> Vec<String> {
+        let mut ids: Vec<String> = store
+            .list_credentials()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn v8_adds_nullable_columns_and_reads_old_rows() {
+        let dir = v7_store_dir();
+        {
+            let conn = Connection::open(dir.path().join("deskvnc.db")).unwrap();
+            insert_v7_vault_row(&conn, "cred-1", "bitwarden", "item-1", 1000);
+            conn.execute(
+                "INSERT INTO credentials (id, name, kind, username, has_secret)
+                 VALUES ('cred-2', 'Office admin', 'password', 'admin', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Store::open(Some(dir.path().to_path_buf())).unwrap();
+        for column in [
+            "vault_username",
+            "vault_uris",
+            "vault_seen_at",
+            "vault_cache_item",
+            "name_follows_item",
+        ] {
+            let notnull: i64 = store
+                .conn
+                .lock()
+                .query_row(
+                    "SELECT \"notnull\" FROM pragma_table_info('credentials') WHERE name = ?1",
+                    [column],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(notnull, 0, "{column} is nullable");
+        }
+        let vault = store.get_credential("cred-1").unwrap().unwrap();
+        let v = vault.vault.expect("still kept in the vault");
+        assert_eq!(v.item_id, "item-1");
+        assert_eq!(v.item_name.as_deref(), Some("Front desk"));
+        assert_eq!(v.username, None);
+        assert!(v.uris.is_empty());
+        assert_eq!(v.seen_at, None);
+        assert!(!vault.name_follows_item);
+        let own = store.get_credential("cred-2").unwrap().unwrap();
+        assert_eq!(own.vault, None);
+        assert!(!own.name_follows_item);
+        assert_eq!(own.username.as_deref(), Some("admin"));
+    }
+
+    /// There is no UNIQUE index on the item, so a build that knows nothing of
+    /// one item backing one row can still add a second row for it.
+    #[test]
+    fn an_older_build_can_still_insert_two_rows_for_one_item() {
+        let (dir, store) = temp_store();
+        drop(store);
+        let conn = Connection::open(dir.path().join("deskvnc.db")).unwrap();
+        insert_v7_vault_row(&conn, "cred-1", "bitwarden", "item-1", 1000);
+        insert_v7_vault_row(&conn, "cred-2", "bitwarden", "item-1", 1001);
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM credentials", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn v8_creates_no_index_on_credentials() {
+        let (_dir, store) = temp_store();
+        let conn = store.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master
+                  WHERE type = 'index' AND tbl_name = 'credentials'
+                    AND name NOT LIKE 'sqlite_autoindex_%'",
+            )
+            .unwrap();
+        let names = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(names.is_empty(), "{names:?}");
+        let unique: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_index_list('credentials') WHERE \"unique\" = 1
+                    AND origin <> 'pk'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unique, 0);
+    }
+
+    /// A URI with user info in it is stored as the scheme, host and port
+    /// alone, whichever write put it there.
+    #[test]
+    fn vault_uris_are_stored_sanitized() {
+        let (_dir, store) = temp_store();
+        let secret = "S3cret-from-vault";
+        let cred = crate::CredentialProfile {
+            id: "cred-1".into(),
+            name: "Front desk".into(),
+            kind: "password".into(),
+            vault: Some(crate::VaultRef {
+                uris: vec![format!("rdp://u:{secret}@srv01")],
+                ..vault_ref()
+            }),
+            ..Default::default()
+        };
+        store.save_credential(&cred).unwrap();
+        let got = store.get_credential("cred-1").unwrap().unwrap();
+        assert_eq!(got.vault.unwrap().uris, ["rdp://srv01"]);
+
+        let item = vault_ref().item_id;
+        store
+            .update_vault_cache(
+                "cred-1",
+                &item,
+                Some("alice"),
+                &[format!("rdp://u:{secret}@srv02:3390/path?q=1")],
+                None,
+                1_700_000_000,
+            )
+            .unwrap();
+        let stored: String = store
+            .conn
+            .lock()
+            .query_row(
+                "SELECT vault_uris FROM credentials WHERE id = 'cred-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, r#"["rdp://srv02:3390"]"#);
+        assert!(!stored.contains(secret));
+    }
+
+    #[test]
+    fn find_or_create_reuses_the_oldest_row() {
+        let (dir, store) = temp_store();
+        drop(store);
+        {
+            let conn = Connection::open(dir.path().join("deskvnc.db")).unwrap();
+            // Added after open's merge would have run, as a racing older
+            // build could.
+            insert_v7_vault_row(&conn, "newer", "bitwarden", "item-1", 2000);
+            insert_v7_vault_row(&conn, "older", "bitwarden", "item-1", 1000);
+        }
+        let store = Store {
+            dir: dir.path().to_path_buf(),
+            conn: Mutex::new(Connection::open(dir.path().join("deskvnc.db")).unwrap()),
+        };
+        assert_eq!(
+            store
+                .find_vault_credential("bitwarden", "item-1")
+                .unwrap()
+                .unwrap()
+                .id,
+            "older"
+        );
+        let mut host = sample_host("Front desk", "desk.example");
+        host.id = "host-1".into();
+        let out = store
+            .save_sign_in(&DbSignIn {
+                host,
+                credential: DbCredential::Vault {
+                    vault: crate::VaultRef {
+                        provider: "Bitwarden".into(),
+                        item_id: " ITEM-1 ".into(),
+                        username: Some("alice".into()),
+                        ..Default::default()
+                    },
+                    new_id: "unused".into(),
+                },
+            })
+            .unwrap();
+        assert_eq!(out.credential_id.as_deref(), Some("older"));
+        assert!(!out.created_credential);
+        assert_eq!(out.host.credential_id.as_deref(), Some("older"));
+        assert_eq!(credential_ids(&store), ["newer", "older"]);
+        let got = store.get_credential("older").unwrap().unwrap();
+        assert_eq!(got.vault.unwrap().username.as_deref(), Some("alice"));
+
+        // An item no row names gets a new row named after it.
+        let mut host = sample_host("Lab", "lab.example");
+        host.id = "host-2".into();
+        let out = store
+            .save_sign_in(&DbSignIn {
+                host,
+                credential: DbCredential::Vault {
+                    vault: crate::VaultRef {
+                        provider: "bitwarden".into(),
+                        item_id: "item-2".into(),
+                        item_name: Some("Lab admin".into()),
+                        ..Default::default()
+                    },
+                    new_id: "cred-new".into(),
+                },
+            })
+            .unwrap();
+        assert!(out.created_credential);
+        let got = store.get_credential("cred-new").unwrap().unwrap();
+        assert_eq!(got.name, "Lab admin");
+        assert!(got.name_follows_item);
+    }
+
+    /// A host write that fails leaves no credential row behind. The host names
+    /// a group that does not exist, which the foreign key refuses.
+    #[test]
+    fn save_sign_in_is_one_transaction() {
+        let (_dir, store) = temp_store();
+        let mut host = sample_host("Front desk", "desk.example");
+        host.id = "host-1".into();
+        host.group_id = Some("no-such-group".into());
+        for credential in [
+            DbCredential::New(crate::CredentialProfile {
+                id: "cred-new".into(),
+                name: "Office admin".into(),
+                kind: "password".into(),
+                username: Some("admin".into()),
+                ..Default::default()
+            }),
+            DbCredential::Vault {
+                vault: vault_ref(),
+                new_id: "cred-vault".into(),
+            },
+        ] {
+            assert!(store
+                .save_sign_in(&DbSignIn {
+                    host: host.clone(),
+                    credential,
+                })
+                .is_err());
+        }
+        assert!(store.list_credentials().unwrap().is_empty());
+        assert!(store.get_host("host-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn dedupe_merges_rows_for_one_item_and_repoints_hosts() {
+        let (_dir, store) = temp_store();
+        {
+            let conn = store.conn.lock();
+            insert_v7_vault_row(&conn, "first", "bitwarden", "item-1", 1000);
+            insert_v7_vault_row(&conn, "second", "bitwarden", "item-1", 2000);
+            insert_v7_vault_row(&conn, "third", "bitwarden", "item-1", 3000);
+            insert_v7_vault_row(&conn, "other", "bitwarden", "item-2", 1500);
+        }
+        host_on(&store, "h1", Some("first"));
+        host_on(&store, "h2", Some("second"));
+        host_on(&store, "h3", Some("third"));
+        host_on(&store, "h4", Some("other"));
+        host_on(&store, "h5", None);
+
+        assert_eq!(store.dedupe_vault_credentials().unwrap(), 2);
+        assert_eq!(credential_ids(&store), ["first", "other"]);
+        for (host, credential) in [
+            ("h1", Some("first")),
+            ("h2", Some("first")),
+            ("h3", Some("first")),
+            ("h4", Some("other")),
+            ("h5", None),
+        ] {
+            assert_eq!(
+                store
+                    .get_host(host)
+                    .unwrap()
+                    .unwrap()
+                    .credential_id
+                    .as_deref(),
+                credential,
+                "{host}"
+            );
+        }
+    }
+
+    /// The merge runs on every open, so a second run, and an open of a
+    /// library with nothing to merge, change nothing.
+    #[test]
+    fn dedupe_is_idempotent() {
+        let (dir, store) = temp_store();
+        {
+            let conn = store.conn.lock();
+            insert_v7_vault_row(&conn, "first", "bitwarden", "item-1", 1000);
+            insert_v7_vault_row(&conn, "second", "bitwarden", "item-1", 2000);
+        }
+        host_on(&store, "h2", Some("second"));
+        drop(store);
+        // Open merges them.
+        let store = Store::open(Some(dir.path().to_path_buf())).unwrap();
+        assert_eq!(credential_ids(&store), ["first"]);
+        let updated = store.get_host("h2").unwrap().unwrap().updated_at;
+        assert_eq!(store.dedupe_vault_credentials().unwrap(), 0);
+        assert_eq!(store.dedupe_vault_credentials().unwrap(), 0);
+        assert_eq!(credential_ids(&store), ["first"]);
+        let h2 = store.get_host("h2").unwrap().unwrap();
+        assert_eq!(h2.credential_id.as_deref(), Some("first"));
+        assert_eq!(
+            h2.updated_at, updated,
+            "a run with nothing to do writes nothing"
+        );
+    }
+
+    #[test]
+    fn dedupe_keeps_case_and_space_variants_together() {
+        let (_dir, store) = temp_store();
+        {
+            let conn = store.conn.lock();
+            insert_v7_vault_row(&conn, "first", "bitwarden", "abc-DEF", 1000);
+            insert_v7_vault_row(&conn, "second", " Bitwarden ", " ABC-def ", 2000);
+        }
+        host_on(&store, "h2", Some("second"));
+        assert_eq!(store.dedupe_vault_credentials().unwrap(), 1);
+        assert_eq!(credential_ids(&store), ["first"]);
+        assert_eq!(
+            store
+                .get_host("h2")
+                .unwrap()
+                .unwrap()
+                .credential_id
+                .as_deref(),
+            Some("first")
+        );
+    }
+
+    /// Only password rows kept in a vault are merged: a key row an older
+    /// build left vault columns on, and DeskVNC rows, stay as they are.
+    #[test]
+    fn dedupe_ignores_key_rows_and_deskvnc_rows() {
+        let (_dir, store) = temp_store();
+        {
+            let conn = store.conn.lock();
+            insert_v7_vault_row(&conn, "vault", "bitwarden", "item-1", 1000);
+            conn.execute(
+                "INSERT INTO credentials (id, name, kind, key_path, created_at,
+                                          vault_provider, vault_item_id)
+                 VALUES ('key', 'Lab key', 'ssh-key', 'C:/keys/id', 500, 'bitwarden', 'item-1')",
+                [],
+            )
+            .unwrap();
+            for (id, created) in [("own-1", 100), ("own-2", 200)] {
+                conn.execute(
+                    "INSERT INTO credentials (id, name, kind, username, has_secret, created_at)
+                     VALUES (?1, 'Office admin', 'password', 'admin', 1, ?2)",
+                    params![id, created],
+                )
+                .unwrap();
+            }
+            insert_v7_vault_row(&conn, "half", "", "item-1", 50);
+        }
+        assert_eq!(store.dedupe_vault_credentials().unwrap(), 0);
+        assert_eq!(
+            credential_ids(&store),
+            ["half", "key", "own-1", "own-2", "vault"]
+        );
+    }
+
+    /// The caches describe the item named in vault_cache_item. A row an
+    /// older build re-pointed at another item shows none of the old item's
+    /// user name or URIs.
+    #[test]
+    fn cache_from_another_item_is_not_shown() {
+        let (_dir, store) = temp_store();
+        let cred = crate::CredentialProfile {
+            id: "cred-1".into(),
+            name: "Front desk".into(),
+            kind: "password".into(),
+            vault: Some(crate::VaultRef {
+                username: Some("alice".into()),
+                uris: vec!["rdp://srv01".into()],
+                seen_at: Some(1_700_000_000),
+                ..vault_ref()
+            }),
+            ..Default::default()
+        };
+        store.save_credential(&cred).unwrap();
+        let shown = store
+            .get_credential("cred-1")
+            .unwrap()
+            .unwrap()
+            .vault
+            .unwrap();
+        assert_eq!(shown.username.as_deref(), Some("alice"));
+
+        // What a v7 build's upsert does: it names the v7 columns only.
+        store
+            .conn
+            .lock()
+            .execute(
+                "UPDATE credentials SET vault_item_id = 'item-2', vault_item_name = 'Lab'
+                  WHERE id = 'cred-1'",
+                [],
+            )
+            .unwrap();
+        let shown = store
+            .get_credential("cred-1")
+            .unwrap()
+            .unwrap()
+            .vault
+            .unwrap();
+        assert_eq!(shown.item_id, "item-2");
+        assert_eq!(shown.username, None);
+        assert!(shown.uris.is_empty());
+        assert_eq!(shown.seen_at, None);
+
+        // A describe of the old item writes nothing to the re-pointed row.
+        assert!(!store
+            .update_vault_cache(
+                "cred-1",
+                &vault_ref().item_id,
+                Some("mallory"),
+                &[],
+                None,
+                1_700_000_100
+            )
+            .unwrap());
+        let shown = store
+            .get_credential("cred-1")
+            .unwrap()
+            .unwrap()
+            .vault
+            .unwrap();
+        assert_eq!(shown.username, None);
+    }
+
+    #[test]
+    fn assign_credential_is_one_transaction() {
+        let (_dir, store) = temp_store();
+        store
+            .save_credential(&crate::CredentialProfile {
+                id: "cred-1".into(),
+                name: "Office admin".into(),
+                kind: "password".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        host_on(&store, "h1", None);
+        host_on(&store, "h2", Some("cred-1"));
+        host_on(&store, "h3", None);
+
+        let hosts = ["h1", "h2", "missing", "h3"].map(String::from);
+        let changed = store.assign_credential(&hosts, Some("cred-1")).unwrap();
+        assert_eq!(
+            changed,
+            ["h1", "h3"],
+            "h2 already had it; missing is skipped"
+        );
+
+        // A credential that is not there changes no host at all.
+        assert!(store.assign_credential(&hosts, Some("gone")).is_err());
+        for h in ["h1", "h2", "h3"] {
+            assert_eq!(
+                store.get_host(h).unwrap().unwrap().credential_id.as_deref(),
+                Some("cred-1"),
+                "{h}"
+            );
+        }
+
+        let changed = store.assign_credential(&hosts, Some("")).unwrap();
+        assert_eq!(changed, ["h1", "h2", "h3"]);
+        for h in ["h1", "h2", "h3"] {
+            assert_eq!(store.get_host(h).unwrap().unwrap().credential_id, None);
+        }
     }
 }

@@ -11,6 +11,7 @@
  */
 
 import { t } from "../i18n";
+import type { VaultTarget } from "./secretProviders";
 
 /**
  * `remote_core::ProtocolKind`, serde `rename_all = "kebab-case"`, which for
@@ -799,4 +800,288 @@ export interface ScanTarget {
   cidrs: string[];
   /** Sent only after the person confirmed a range larger than a /22. */
   allowLarge: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Sign in: the host editor's one save, and what it answers
+// ---------------------------------------------------------------------------
+//
+// Mirrors `src-tauri/src/commands/signin.rs` (IPC_CONTRACT.md, credentials).
+// Everything here goes webview to Rust, or comes back without a secret: a
+// password only ever travels inward, inside a `SecretChange`, and no response
+// type below has a field that could carry one (`signIn.test.ts` checks).
+
+/**
+ * A secret box in the editor: leave what is stored, set it, or empty it.
+ * Serde `tag = "action"`, kebab-case.
+ */
+export type SecretChange = { action: "keep" } | { action: "set"; value: string } | { action: "clear" };
+
+/** Which VNC slot a password goes in, from `vncTakesUsername` (`hostDraft.ts`). */
+export type VncSlot = "password-only" | "account";
+
+/**
+ * One login as the editor typed it. A missing `userName` keeps the stored
+ * one and `""` empties it; the name goes whole, `CORP\alice` included, and
+ * Rust splits it at connect.
+ */
+export interface LoginInput {
+  userName?: string | null;
+  password?: SecretChange;
+  /** Shared key logins only; a host's own key path is in `sshSettings`. */
+  keyPath?: string | null;
+  passphrase?: SecretChange;
+  vncSlot?: VncSlot | null;
+}
+
+/** Where a new Bitwarden item goes. Mirrors `vnc_store::Destination`. */
+export interface Destination {
+  organizationId: string | null;
+  collectionIds: string[];
+  folderId: string | null;
+}
+
+/** An id with the name to show; the UI shows the id when the name is null. */
+export interface NamedRef {
+  id: string;
+  name: string | null;
+}
+
+/** An organization a new item can go to, with the collections it can go in. */
+export interface OrgDestination {
+  id: string;
+  name: string;
+  collections: NamedRef[];
+}
+
+/** Mirrors `vnc_store::Destinations`, the answer of `vault_destinations`. */
+export interface Destinations {
+  folders: NamedRef[];
+  organizations: OrgDestination[];
+}
+
+/** What a move does about one field that differs between DeskVNC and the item. */
+export type Choice = "keepItem" | "replaceWithDeskvnc";
+
+/** Serde's external tagging of `MoveTarget`: a new item, or one already there. */
+export type MoveTarget = { create: { itemName: string; destination: Destination } } | { itemId: string };
+
+/** A change to a shared DeskVNC login from the host editor. */
+export interface CredentialEdit {
+  name?: string | null;
+  login?: LoginInput | null;
+}
+
+/**
+ * A change to a picked Bitwarden item. `addHostAddress` asks Rust to add the
+ * host's own address, which it builds from the host row; the webview never
+ * sends a URI to write.
+ */
+export interface VaultUpdateInput {
+  userName?: string | null;
+  password?: SecretChange;
+  addHostAddress?: boolean;
+  expectedRevision?: string | null;
+}
+
+/**
+ * How a host signs in after a Save. Serde `tag = "source"`, camelCase.
+ *
+ * `vaultItem.username` and `targets` are what the picker showed; Rust uses
+ * them only for its display cache and never to sign in.
+ */
+export type SignInPlan =
+  | { source: "keep" }
+  | { source: "host"; login: LoginInput }
+  | { source: "credential"; credentialId: string; edit: CredentialEdit | null }
+  | { source: "newCredential"; name: string; kind: string; login: LoginInput; copyFromHost: boolean }
+  | {
+      source: "vaultItem";
+      provider: string;
+      itemId: string;
+      itemName: string | null;
+      username: string | null;
+      targets: VaultTarget[];
+      update: VaultUpdateInput | null;
+    }
+  | {
+      source: "newVaultItem";
+      provider: string;
+      itemName: string;
+      destination: Destination;
+      login: LoginInput;
+      addHostAddress: boolean;
+      copyFromHost: boolean;
+      marker: string | null;
+      createdItemId: string | null;
+    }
+  | {
+      source: "moveCredential";
+      credentialId: string;
+      provider: string;
+      target: MoveTarget;
+      passwordChoice: Choice | null;
+      userNameChoice: Choice | null;
+      marker: string | null;
+    };
+
+/**
+ * A move into an existing item found a difference and wrote nothing. The
+ * user names are not secrets; the passwords were compared in Rust and only
+ * the answer comes back.
+ */
+export interface NeedsChoice {
+  passwordDiffers: boolean;
+  userNameDiffers: boolean;
+  itemUserName: string | null;
+  loginUserName: string | null;
+}
+
+/** What `save_host_sign_in` answers when nothing failed. */
+export type SaveOutcome =
+  | {
+      status: "saved";
+      host: HostProfile;
+      credentialId: string | null;
+      createdItemId: string | null;
+      warnings: string[];
+    }
+  | ({ status: "needsChoice" } & NeedsChoice);
+
+/** Which step of a Save failed. Each starts only when the one before worked. */
+export type SignInStage = "validate" | "vault" | "database" | "keychain";
+
+/**
+ * A failed Save, thrown by the sign in commands. `marker` and
+ * `createdItemId` come with a failure after (or during) a create, so that
+ * sending them back finds the item made before instead of making another.
+ */
+export interface SignInError {
+  stage: SignInStage;
+  code: string;
+  message: string;
+  createdItemId?: string;
+  marker?: string;
+  /**
+   * The host row was written and only its password was not. Set on that one
+   * keychain error alone: a keychain error before the database step (a
+   * shared login's secret, a copy read) saved nothing, and its stage is
+   * also "keychain".
+   */
+  hostSaved?: boolean;
+}
+
+const SIGN_IN_STAGES: readonly string[] = ["validate", "vault", "database", "keychain"];
+
+/** Whether a rejection is the shell's `SignInError` object rather than a plain message. */
+export function isSignInError(e: unknown): e is SignInError {
+  if (typeof e !== "object" || e === null) return false;
+  const o = e as Record<string, unknown>;
+  return (
+    typeof o.stage === "string" &&
+    SIGN_IN_STAGES.includes(o.stage) &&
+    typeof o.code === "string" &&
+    typeof o.message === "string"
+  );
+}
+
+/** Mirrors `vnc_store::ItemState`, kebab-case. */
+export type ItemState =
+  | "usable"
+  | "read-only"
+  | "archived"
+  | "password-hidden"
+  | "not-a-login"
+  | "missing"
+  | "in-trash";
+
+/**
+ * What DeskVNC may know about a Bitwarden item: never its password, its
+ * TOTP or its passkeys, only whether it has them. `uris` were rendered by
+ * Rust from parsed targets, so they carry no user name or password.
+ */
+export interface ItemDescription {
+  state: ItemState;
+  id: string;
+  name: string;
+  username: string | null;
+  uris: string[];
+  /** Usable distinct URIs before the cap, for "+N more". */
+  uriCount: number;
+  targets: VaultTarget[];
+  organization: NamedRef | null;
+  collections: NamedRef[];
+  folderId: string | null;
+  readOnly: boolean;
+  hidePasswords: boolean;
+  hasPassword: boolean;
+  hasTotp: boolean;
+  passkeys: number;
+  /** Carries the hidden "DeskVNC id" field: DeskVNC made it. */
+  marked: boolean;
+  /** For `expectedRevision`: an update is refused when the item changed since. */
+  revision: string | null;
+  /** The sync before the read failed, so this is Bitwarden's cached copy. */
+  stale: boolean;
+}
+
+/** What a provider can do beyond reading. Mirrors `vnc_store::ProviderCaps`. */
+export interface ProviderCaps {
+  describe: boolean;
+  destinations: boolean;
+  create: boolean;
+  update: boolean;
+  marker: boolean;
+}
+
+/** What `move_login_to_vault` answers when nothing failed. */
+export type MoveLoginResult =
+  | { status: "moved"; credentialId: string; itemId: string; warnings: string[] }
+  | ({ status: "needsChoice" } & NeedsChoice);
+
+/** Why `assign_sign_in` left a host out: it is gone, the login is a key file the host does not
+ *  sign in with, or the host cannot use a saved login at all. */
+export type SkipReason = "missing" | "key-only" | "does-not-fit";
+
+/** What `assign_sign_in` answers. */
+export interface AssignResult {
+  assigned: string[];
+  skipped: { hostId: string; reason: SkipReason }[];
+  credentialId: string | null;
+}
+
+/** Where a password typed at the connect prompt is saved once the server accepts it. */
+export type SaveTypedLogin = "none" | "host" | "credential" | "vault";
+
+/** What the connect prompt is told about the login its host uses. No secret. */
+export interface SignInTarget {
+  kind: "own" | "shared" | "vault";
+  credentialId: string | null;
+  name: string | null;
+  hostCount: number;
+  userName: string | null;
+  provider: string | null;
+  /** Null when the item is personal, and when it could not be described. */
+  organization: string | null;
+  readOnly: boolean;
+  passwordHidden: boolean;
+  state: ItemState | null;
+}
+
+/** Payload of `credentials-changed`, sent to every window after a sign in write. */
+export interface CredentialsChanged {
+  hostIds: string[];
+  credentialIds: string[];
+}
+
+/**
+ * Payload of `typed-login-not-saved`: a password typed at the prompt was not
+ * written. `target-changed` means the host's login changed while the prompt
+ * was open, and `message` says so; any other code is a provider failure.
+ */
+export interface TypedLoginNotSaved {
+  sessionId: string;
+  hostId: string;
+  code: string;
+  message: string;
 }

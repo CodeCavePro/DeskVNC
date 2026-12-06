@@ -157,6 +157,22 @@ fn main() {
             "credential_backend",
             "unlock_credentials",
             "credential_status",
+            // password managers (state, unlock and search; the login itself
+            // is fetched in Rust at connect time and never returned)
+            "secret_providers",
+            "unlock_secret_provider",
+            "lock_secret_provider",
+            "search_secret_provider",
+            // sign in: one save for the host editor, and the vault writes
+            // that only run when the button names the vault
+            "save_host_sign_in",
+            "describe_vault_item",
+            "vault_destinations",
+            "move_login_to_vault",
+            "copy_login_from_vault",
+            "share_host_login",
+            "assign_sign_in",
+            "sign_in_target",
             // discovery
             "start_discovery",
             "stop_discovery",

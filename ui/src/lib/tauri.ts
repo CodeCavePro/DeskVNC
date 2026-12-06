@@ -5,7 +5,24 @@
  */
 import { invoke, isTauri as tauriDetect } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { HostProfile, ProtocolKind } from "./types";
+import type {
+  AssignResult,
+  Choice,
+  CredentialsChanged,
+  Destinations,
+  HostProfile,
+  ItemDescription,
+  MoveLoginResult,
+  MoveTarget,
+  ProtocolKind,
+  SaveOutcome,
+  SaveTypedLogin,
+  SecretChange,
+  SignInPlan,
+  SignInTarget,
+  TypedLoginNotSaved,
+} from "./types";
+import type { VaultTarget } from "./secretProviders";
 
 export function inTauri(): boolean {
   try {
@@ -55,6 +72,31 @@ export async function safeListen<T>(
   if (!inTauri()) return () => undefined;
   try {
     return await listen<T>(event, (e) => handler(e.payload));
+  } catch (err) {
+    console.warn(`[tauri] listen "${event}" failed:`, err);
+    return () => undefined;
+  }
+}
+
+/**
+ * listen() for an event the shell sends to THIS window with `emit_to(label)`,
+ * and to nobody else.
+ *
+ * `safeListen` cannot do that. A plain `listen()` registers with the target
+ * `Any`, and Tauri hands an event emitted to one window's label to every
+ * `Any` listener in every window as well, so an event "for the window that
+ * asked" arrived in all of them. The other label-targeted events get away
+ * with it because their payload carries a session id to filter on. This one
+ * registers on the current webview window, which is what the label matches.
+ */
+export async function safeListenHere<T>(
+  event: string,
+  handler: (payload: T) => void,
+): Promise<UnlistenFn> {
+  if (!inTauri()) return () => undefined;
+  try {
+    const { getCurrentWebviewWindow } = await import("@tauri-apps/api/webviewWindow");
+    return await getCurrentWebviewWindow().listen<T>(event, (e) => handler(e.payload));
   } catch (err) {
     console.warn(`[tauri] listen "${event}" failed:`, err);
     return () => undefined;
@@ -234,8 +276,8 @@ export function openSessionWindow(
  * until this (or {@link cancelCredentials}) arrives.
  *
  * `username` must be null for password-only methods, and `domain` for
- * everything except an RDP logon that has one. `save` is the "remember
- * this" checkbox, the shell holds it in memory and only writes to the
+ * everything except an RDP logon that has one. `save` is the older
+ * "remember this" flag that `saveTypedLogin` replaces; the shell holds the answer in memory and only writes to the
  * keychain once the server actually accepts it, so a wrong password is never
  * persisted.
  *
@@ -250,14 +292,153 @@ export async function provideCredentials(
   domain: string | null,
   password: string,
   save: boolean,
+  saveTypedLogin?: SaveTypedLogin,
 ): Promise<void> {
   if (!inTauri()) return;
-  await invoke("provide_credentials", { sessionId, username, domain, password, save });
+  // `saveTypedLogin` says where an accepted password goes; without it the
+  // shell reads `save` as "this host", as it always has, so a caller that
+  // does not know the new choice keeps today's behaviour.
+  await invoke("provide_credentials", {
+    sessionId,
+    username,
+    domain,
+    password,
+    save,
+    ...(saveTypedLogin ? { saveTypedLogin } : {}),
+  });
 }
 
 /** Dismiss the prompt and abandon the connection attempt. */
 export async function cancelCredentials(sessionId: string): Promise<void> {
   await safeInvoke("cancel_credentials", { sessionId }, null);
+}
+
+// ---------------------------------------------------------------------------
+// Sign in (`src-tauri/src/commands/signin.rs`, IPC_CONTRACT.md, credentials)
+// ---------------------------------------------------------------------------
+//
+// All of these go through `mustInvoke`, never `safeInvoke`: a write that
+// silently did nothing would leave the editor claiming a login it does not
+// have. A rejection is passed on untouched, so the caller's `isSignInError`
+// sees the shell's `{ stage, code, message, createdItemId?, marker? }`.
+// Passwords travel inward only, inside a `SecretChange`; no answer below
+// carries one.
+
+/**
+ * Save a host and how it signs in, in one command: a new shared secret
+ * first, then the vault, then one database transaction, then the keychain.
+ * Optional parts are left out of the request when not given, so "not given"
+ * and "keep" mean the same thing to the shell.
+ */
+export function saveHostSignIn(
+  host: HostProfile,
+  signIn: SignInPlan,
+  gatewayPassword?: SecretChange,
+  tunnelPassphrase?: SecretChange,
+  deleteOwnLogin?: boolean,
+): Promise<SaveOutcome> {
+  return mustInvoke<SaveOutcome>("save_host_sign_in", {
+    host,
+    signIn,
+    ...(gatewayPassword ? { gatewayPassword } : {}),
+    ...(tunnelPassphrase ? { tunnelPassphrase } : {}),
+    ...(deleteOwnLogin !== undefined ? { deleteOwnLogin } : {}),
+  });
+}
+
+/**
+ * What DeskVNC may know about one vault item, read fresh (the shell syncs
+ * first when its copy is older than 30 seconds). With `credentialId` the
+ * shell also refreshes that login's display cache. Locked is a `SignInError`
+ * with code `locked`, never the unlock modal.
+ */
+export function describeVaultItem(
+  provider: string,
+  itemId: string,
+  credentialId?: string,
+): Promise<ItemDescription> {
+  return mustInvoke<ItemDescription>("describe_vault_item", {
+    provider,
+    itemId,
+    ...(credentialId ? { credentialId } : {}),
+  });
+}
+
+/** Where a new item can go: folders, and organizations with their writable collections. */
+export function vaultDestinations(provider: string): Promise<Destinations> {
+  return mustInvoke<Destinations>("vault_destinations", { provider });
+}
+
+/** The Logins screen's move: a shared DeskVNC login into a new or existing vault item. */
+export interface MoveLoginRequest {
+  credentialId: string;
+  provider: string;
+  target: MoveTarget;
+  passwordChoice: Choice | null;
+  userNameChoice: Choice | null;
+  /** From an earlier failed create, so a retry links the item made before. */
+  marker?: string | null;
+}
+
+/**
+ * Move a shared login into the vault. Answers `needsChoice` without writing
+ * anything when the item's password or user name differs and no choice was
+ * given; the passwords are compared in Rust and never sent here.
+ */
+export function moveLoginToVault(request: MoveLoginRequest): Promise<MoveLoginResult> {
+  const { marker, ...rest } = request;
+  return mustInvoke<MoveLoginResult>("move_login_to_vault", { ...rest, ...(marker ? { marker } : {}) });
+}
+
+/** Copy a vault login's password into DeskVNC; the item is not touched. */
+export function copyLoginFromVault(credentialId: string): Promise<{ credentialId: string }> {
+  return mustInvoke<{ credentialId: string }>("copy_login_from_vault", { credentialId });
+}
+
+/** Turn a host's own login into a shared one named `name`, read and moved in Rust. */
+export function shareHostLogin(hostId: string, name: string): Promise<{ credentialId: string }> {
+  return mustInvoke<{ credentialId: string }>("share_host_login", { hostId, name });
+}
+
+/** The vault item a bulk "Sign in with..." points hosts at; user name and targets are display only. */
+export interface AssignVaultItem {
+  provider: string;
+  itemId: string;
+  itemName: string | null;
+  username?: string | null;
+  targets?: VaultTarget[];
+}
+
+/**
+ * Point several hosts at one login in one transaction: a shared login
+ * (`credentialId`, null for each host's own) or a vault item. Hosts the
+ * login does not fit are skipped with a reason. No keychain change.
+ */
+export function assignSignIn(
+  hostIds: string[],
+  login: { credentialId: string | null } | { vaultItem: AssignVaultItem },
+): Promise<AssignResult> {
+  return mustInvoke<AssignResult>("assign_sign_in", { hostIds, ...login });
+}
+
+/** What the connect prompt is told about the login its session's host uses. No secret. */
+export function signInTarget(sessionId: string): Promise<SignInTarget> {
+  return mustInvoke<SignInTarget>("sign_in_target", { sessionId });
+}
+
+/** Every window hears this after a sign in write, so lists of hosts and logins refresh. */
+export function onCredentialsChanged(handler: (payload: CredentialsChanged) => void): Promise<UnlistenFn> {
+  return safeListen<CredentialsChanged>("credentials-changed", handler);
+}
+
+/**
+ * A password typed at the prompt was not saved: the vault refused it, or
+ * the host's login changed while the prompt was open (`target-changed`).
+ * Reported only; nothing retries it, since that would mean keeping the
+ * typed password in the shell.
+ */
+export function onTypedLoginNotSaved(handler: (payload: TypedLoginNotSaved) => void): Promise<UnlistenFn> {
+  return safeListen<TypedLoginNotSaved>("typed-login-not-saved", handler);
 }
 
 // ---------------------------------------------------------------------------

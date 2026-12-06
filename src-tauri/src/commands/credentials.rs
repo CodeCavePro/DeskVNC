@@ -56,9 +56,11 @@ pub async fn save_password(
     .await
 }
 
-/// A saved credential's secret is written only by `save_saved_credential`.
-/// The host commands merge a host shaped blob, which has no `secret`, so a
-/// host id spelt like a saved credential's account would erase it.
+/// The host commands here merge a host shaped blob, which has no `secret`,
+/// and must never touch a `credential:<id>` account: a host id spelt like
+/// one would erase that shared login's secret. Shared secrets are written
+/// only by the sign in commands in `signin.rs` (save, move, copy, the
+/// Logins screen) and by the prompt's typed save in `session.rs`.
 fn refuse_saved_credential_account(host_id: &str) -> Result<(), String> {
     if host_id.starts_with(vnc_store::CREDENTIAL_ACCOUNT_PREFIX) {
         return Err("that is a saved credential, not a host".into());
@@ -68,7 +70,7 @@ fn refuse_saved_credential_account(host_id: &str) -> Result<(), String> {
 
 /// A password of any kind. An SSH key passphrase alone does not count: the
 /// key icon has always meant "you will not be asked for a password".
-fn holds_password(creds: &StoredCredentials) -> bool {
+pub(crate) fn holds_password(creds: &StoredCredentials) -> bool {
     creds.vnc_password.is_some()
         || creds.vencrypt_pass.is_some()
         || creds.rdp_password.is_some()
@@ -283,18 +285,28 @@ pub async fn list_saved_credentials(
 /// Create or update a saved credential. `secret` is the password or key
 /// passphrase; absent or empty keeps the stored one. Every host that names
 /// the credential uses the new values on its next connect.
+///
+/// The Logins screen sends `login` (a row kept in DeskVNC, the secret as a
+/// `SecretChange`) or `vaultUpdate` (a row kept in a password manager, the
+/// change to write to its item) instead of `secret`; either runs the editor's
+/// order, a new secret first and the item before the row. See
+/// `signin::save_saved_body`.
 #[tauri::command]
 pub async fn save_saved_credential(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
+    providers: State<'_, super::providers::Providers>,
     credential: vnc_store::CredentialProfile,
-    secret: Option<String>,
+    secret: Option<super::signin::Secret>,
+    login: Option<super::signin::LoginInput>,
+    vault_update: Option<super::signin::VaultUpdateInput>,
 ) -> Result<vnc_store::CredentialProfile, String> {
-    let store = state.store.clone();
-    let credentials = state.credentials.clone();
-    super::blocking(move || {
-        vnc_store::save_credential_profile(&store, &credentials, &credential, secret.as_deref())
-    })
-    .await
+    let changes = super::signin::SavedChanges {
+        secret,
+        login,
+        vault_update,
+    };
+    super::signin::save_saved(&app, &state, &providers, credential, changes).await
 }
 
 /// Delete a saved credential. Every host that used it is unlinked; with
@@ -318,8 +330,8 @@ pub async fn delete_saved_credential(
 mod tests {
     use super::*;
 
-    /// The payload exactly as `vncCredentialPayload` in
-    /// `ui/src/lib/hostDraft.ts` sends it over IPC.
+    /// A host-shaped `StoredCredentials` blob as it arrives over IPC, in the
+    /// camelCase the webview uses.
     fn sent(json: &str) -> StoredCredentials {
         serde_json::from_str(json).expect("the IPC shape parses")
     }

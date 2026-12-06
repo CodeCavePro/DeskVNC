@@ -7,11 +7,22 @@ import {
   hostHasSavedSecret,
   hostsUsing,
   linkedCredential,
+  loginOptionLabel,
+  loginUserName,
   type SavedCredential,
 } from "./savedCredentials";
 
 function cred(id: string, kind: string, name = id, hasSecret = true): SavedCredential {
   return { id, name, kind, username: "u", domain: null, keyPath: null, hasSecret, createdAt: 1, updatedAt: 1 };
+}
+
+/** A credential kept in Bitwarden: no user name, no secret in DeskVNC. */
+function inBitwarden(id: string, name = id, itemName: string | null = "Front desk"): SavedCredential {
+  return {
+    ...cred(id, "password", name, false),
+    username: null,
+    vault: { provider: "bitwarden", itemId: `item-${id}`, itemName },
+  };
 }
 
 function host(name: string, protocol: string, credentialId: string | null, hasPassword = false): HostProfile {
@@ -56,5 +67,45 @@ describe("saved credentials", () => {
     expect(deleteSummary(c, [])).toContain("No host uses Office");
     const many = Array.from({ length: 7 }, (_, i) => host(`h${i}`, "rdp", "p"));
     expect(deleteSummary(c, many)).toContain("and 2 more");
+  });
+
+  it("light the key icon for a host on a Bitwarden credential", () => {
+    const all = [inBitwarden("bw"), cred("empty", "password", "e", false)];
+    expect(hostHasSavedSecret(host("a", "rdp", "bw"), all)).toBe(true);
+    expect(hostHasSavedSecret(host("b", "ssh", "bw"), all)).toBe(true);
+    // Never for a protocol it does not fit.
+    expect(hostHasSavedSecret(host("c", "boundary", "bw"), all)).toBe(false);
+    expect(hostHasSavedSecret(host("d", "rdp", "empty"), all)).toBe(false);
+  });
+
+  it("say a delete leaves the vault item alone", () => {
+    const c = inBitwarden("bw", "Front desk");
+    const using = [host("Reception", "rdp", "bw")];
+    const text = deleteSummary(c, using);
+    expect(text).toContain("1 host uses it: Reception.");
+    expect(text).toContain("Nothing is removed from Bitwarden.");
+    // It is never copied onto its hosts, and has no password in DeskVNC.
+    expect(text).not.toContain("Keep a copy");
+    expect(deleteSummary(c, [])).toBe("No host uses Front desk. Nothing is removed from Bitwarden.");
+  });
+});
+
+describe("a shared login in the Login select", () => {
+  it("names who it signs in as and how many hosts use it", () => {
+    expect(loginOptionLabel({ ...cred("a", "password", "Ops admin"), username: "alice" }, 3)).toBe(
+      "Ops admin (alice, 3 hosts)",
+    );
+    expect(loginOptionLabel({ ...cred("a", "password", "Ops admin"), username: "alice" }, 1)).toBe(
+      "Ops admin (alice, 1 host)",
+    );
+    expect(loginOptionLabel({ ...cred("a", "password", "Ops admin"), username: null }, 2)).toBe("Ops admin (2 hosts)");
+  });
+
+  it("joins a legacy domain, and reads a vault login's user from the cache", () => {
+    expect(loginUserName({ username: "alice", domain: "CORP", vault: null })).toBe("CORP\\alice");
+    expect(loginUserName({ username: " ", domain: "CORP", vault: null })).toBeNull();
+    const kept = inBitwarden("bw", "Front desk");
+    expect(loginUserName(kept)).toBeNull();
+    expect(loginUserName({ ...kept, vault: { ...kept.vault!, username: "reception" } })).toBe("reception");
   });
 });

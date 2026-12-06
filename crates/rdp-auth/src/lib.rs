@@ -80,7 +80,10 @@ pub use bindings::{gss_channel_bindings_struct, ChannelBindings, EndPointHash};
 pub use credssp::{CredSspClient, CredSspConfig, MechanismId, MechanismSet};
 pub use error::{AuthError, Class};
 pub use gss::{GssMechanism, GssStep};
-pub use identity::{service_principal_name, split_qualified_username, Identity};
+pub use identity::{
+    logon_account, service_principal_name, split_qualified_username, DomainFrom, Identity,
+    LogonAccount,
+};
 #[cfg(feature = "kerberos")]
 pub use kerberos::{KerberosClient, KerberosConfig};
 pub use ntlm::{NtlmClient, NtlmConfig, NtlmSession};

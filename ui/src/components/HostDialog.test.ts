@@ -2,9 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { act } from "react";
-import { HostDialog, draftFromHost, type HostDraft } from "./HostDialog";
+import { HostDialog, draftFromHost, type HostDraft, type HostSave } from "./HostDialog";
 import { blankHostProfile } from "../lib/types";
-import { vncCredentialPayload, vncTakesUsername } from "../lib/hostDraft";
 
 // The editor asks the keychain for saved names and whether a password is
 // there. Those answers are what a host saved by 0.29.0 would give.
@@ -67,7 +66,7 @@ function button(text: string): HTMLButtonElement {
   return b as HTMLButtonElement;
 }
 
-async function open(onSave: (d: HostDraft) => void): Promise<void> {
+async function open(onSave: (d: HostDraft, save: HostSave) => void): Promise<void> {
   await act(async () => {
     root.render(
       createElement(HostDialog, { draft: savedMac(), groups: [], tags: [], onSave, onClose: () => {} }),
@@ -83,36 +82,37 @@ describe("editing a saved Mac", () => {
   it("shows the saved user name and says a password is kept", async () => {
     await open(() => {});
     expect(field("User name").value).toBe("alice");
-    expect(field("Password").placeholder).toContain("unchanged");
+    expect(field("Password").placeholder).toBe("Saved. Type to replace it.");
   });
 
   it("saves a new user name and password typed over the old ones", async () => {
-    const saved: HostDraft[] = [];
-    await open((d) => saved.push(d));
+    const saves: HostSave[] = [];
+    await open((_d, s) => saves.push(s));
     type(field("User name"), "bob");
     type(field("Password"), "new-secret");
     await act(async () => {
-      button("Save Changes").click();
+      button("Save").click();
     });
-    expect(saved).toHaveLength(1);
-    const d = saved[0];
-    // The exact payload Library sends to `save_password` for this draft.
-    expect(vncCredentialPayload(d.vncUser, d.password, vncTakesUsername(d.securityPref, d.osHint))).toEqual({
-      vencryptUser: "bob",
-      vencryptPass: "new-secret",
+    expect(saves).toHaveLength(1);
+    // The plan Library hands to `save_host_sign_in`: the typed pair, in the
+    // account slot Apple Screen Sharing signs in with.
+    expect(saves[0].plan).toMatchObject({
+      source: "host",
+      login: { userName: "bob", password: { action: "set", value: "new-secret" }, vncSlot: "account" },
     });
   });
 
   it("keeps the saved login when the boxes are left alone", async () => {
-    const saved: HostDraft[] = [];
-    await open((d) => saved.push(d));
+    const saves: HostSave[] = [];
+    await open((_d, s) => saves.push(s));
     await act(async () => {
-      button("Save Changes").click();
+      button("Save").click();
     });
-    const d = saved[0];
-    expect(d.password).toBe("");
-    // Only the name goes back, and the Rust merge keeps the stored password.
-    expect(vncCredentialPayload(d.vncUser, d.password, true)).toEqual({ vencryptUser: "alice" });
+    // Nothing typed, so nothing of the login is written: the name and the
+    // password in the keychain stay as they are.
+    const plan = saves[0].plan;
+    expect(plan).toMatchObject({ source: "host", login: { password: { action: "keep" } } });
+    expect(plan.source === "host" && "userName" in plan.login).toBe(false);
   });
 
   it("asks each time by default and saves a chosen session for someone at the Mac", async () => {
@@ -131,7 +131,7 @@ describe("editing a saved Mac", () => {
       select.dispatchEvent(new Event("change", { bubbles: true }));
     });
     await act(async () => {
-      button("Save Changes").click();
+      button("Save").click();
     });
     expect(saved[0]?.macSession).toBe("share");
   });
@@ -171,7 +171,9 @@ describe("a host imported from a .rdp file", () => {
           draft: importedDraft(),
           groups: [],
           tags: [],
-          onSave: (d: HostDraft) => saved.push(d),
+          onSave: (d: HostDraft) => {
+            saved.push(d);
+          },
           onClose: () => {},
         }),
       );

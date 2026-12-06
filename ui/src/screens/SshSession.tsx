@@ -28,7 +28,7 @@ import { buildTheme, createTerminal, watchTerminalResize, watchThemeChanges } fr
 import { captureTerminalThumbnail } from "../render/TerminalThumbnail";
 import { ConnectingOverlay, DisconnectedOverlay, ReconnectOverlay } from "../components/SessionOverlays";
 import { CertPrompt } from "../components/CertPrompt";
-import { CredentialPrompt } from "../components/CredentialPrompt";
+import { CredentialPrompt, useTypedLoginNotSaved } from "../components/CredentialPrompt";
 import { SshHostKeyPrompt } from "../components/SshHostKeyPrompt";
 import { ToastShelf } from "../components/primitives";
 import { useToasts } from "../state/ToastContext";
@@ -163,6 +163,9 @@ export function SshSession({
 
   const session = useSession(params, bridge);
   useAutoSaveNotice(params, session.state, session.desktopName, push);
+  // A password typed at the prompt that the vault or the keychain then
+  // refused: the prompt is long gone, so the window says it.
+  useTypedLoginNotSaved(session.sessionId);
   const sessionRef = useRef(session);
   sessionRef.current = session;
 
@@ -486,6 +489,7 @@ export function SshSession({
             request={session.credentialRequest}
             hostName={params.name}
             protocol={params.protocol}
+            sessionId={session.sessionId}
             previous={session.lastCredentialAnswer}
             onSubmit={session.submitCredentials}
             onCancel={session.dismissCredentialPrompt}

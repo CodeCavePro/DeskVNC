@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   portOnProtocolChange,
   portWasTouched,
-  vncCredentialPayload,
+  vncSlot,
   vncTakesUsername,
 } from "./hostDraft";
 import { blankHostProfile, type HostProfile } from "./types";
@@ -56,6 +56,20 @@ describe("portWasTouched", () => {
   });
 });
 
+describe("vncSlot", () => {
+  it("puts the password beside the account when the security type takes one", () => {
+    expect(vncSlot("apple-dh", "unknown")).toBe("account");
+    expect(vncSlot(null, "macos")).toBe("account");
+    expect(vncSlot("ra2", "linux")).toBe("account");
+  });
+
+  it("keeps it password only otherwise", () => {
+    expect(vncSlot(null, "windows")).toBe("password-only");
+    expect(vncSlot("auto", "linux")).toBe("password-only");
+    expect(vncSlot("vnc", "macos")).toBe("password-only");
+  });
+});
+
 describe("vncTakesUsername", () => {
   it("asks for an account with Apple Screen Sharing, whatever the OS hint says", () => {
     expect(vncTakesUsername("apple-dh", "macos")).toBe(true);
@@ -84,28 +98,6 @@ describe("vncTakesUsername", () => {
   });
 });
 
-describe("vncCredentialPayload", () => {
-  it("sends the user name and password as one pair for an account method", () => {
-    expect(vncCredentialPayload("  alice ", "pw", true)).toEqual({
-      vencryptUser: "alice",
-      vencryptPass: "pw",
-    });
-  });
-
-  it("sends only what was typed, so a blank box keeps what is stored", () => {
-    expect(vncCredentialPayload("alice", "", true)).toEqual({ vencryptUser: "alice" });
-    expect(vncCredentialPayload("", "pw", true)).toEqual({ vencryptPass: "pw" });
-    expect(vncCredentialPayload("   ", "", true)).toBeNull();
-  });
-
-  it("keeps a password only host on the plain VNC password, as before", () => {
-    expect(vncCredentialPayload("", "pw", false)).toEqual({ vncPassword: "pw" });
-    // A name left in the box from an earlier security type is not saved.
-    expect(vncCredentialPayload("alice", "pw", false)).toEqual({ vncPassword: "pw" });
-    expect(vncCredentialPayload("", "", false)).toBeNull();
-  });
-});
-
 describe("the VNC user name through the host draft", () => {
   // The host from issue #9: a Mac with Apple Screen Sharing pinned.
   const mac: HostProfile = {
@@ -119,34 +111,17 @@ describe("the VNC user name through the host draft", () => {
 
   it("starts blank and shows the field for the reporter's Mac", () => {
     const d = draftFromHost(mac);
-    expect(d.vncUser).toBe("");
+    expect(d.signIn.userName).toBe("");
     expect(vncTakesUsername(d.securityPref, d.osHint)).toBe(true);
   });
 
-  it("saves what was typed and reopens without reading it back", () => {
-    const typed = { ...draftFromHost(mac), vncUser: "alex", password: "secret" };
-    expect(
-      vncCredentialPayload(
-        typed.vncUser,
-        typed.password,
-        vncTakesUsername(typed.securityPref, typed.osHint),
-      ),
-    ).toEqual({ vencryptUser: "alex", vencryptPass: "secret" });
-
-    // Reopened after the save: the field is still there and still blank (no
-    // secret or account crosses back into the webview), and since a
-    // credential now exists a blank box means "keep the saved one".
+  it("reopens after a save without reading the login back", () => {
+    // No secret crosses back into the webview, and since a credential now
+    // exists a blank box means "keep the saved one".
     const reopened = draftFromHost({ ...mac, hasPassword: true });
-    expect(reopened.vncUser).toBe("");
+    expect(reopened.signIn.password).toBe("");
     expect(reopened.hasPassword).toBe(true);
     expect(reopened.securityPref).toBe("apple-dh");
-    expect(
-      vncCredentialPayload(
-        reopened.vncUser,
-        reopened.password,
-        vncTakesUsername(reopened.securityPref, reopened.osHint),
-      ),
-    ).toBeNull();
   });
 
   it("hides the field once the host is switched to a password only type", () => {

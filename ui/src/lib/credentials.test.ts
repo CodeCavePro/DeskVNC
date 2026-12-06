@@ -1,30 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { joinDomainUser, promptStart, splitDomainUser } from "./credentials";
-
-describe("splitDomainUser", () => {
-  it("splits a down-level name", () => {
-    expect(splitDomainUser("CORP\\alice")).toEqual({ domain: "CORP", user: "alice" });
-    expect(splitDomainUser("corp.local\\alice")).toEqual({ domain: "corp.local", user: "alice" });
-  });
-
-  it("leaves a UPN alone", () => {
-    // THE row that matters. An RDP server accepts a UPN as the user name
-    // with an empty domain; splitting it at the `@` and sending
-    // "corp.com\alice" fails against Entra ID and against any forest whose
-    // NetBIOS name is not the DNS label.
-    expect(splitDomainUser("alice@corp.com")).toEqual({ domain: null, user: "alice@corp.com" });
-  });
-
-  it("takes the last backslash, because a name may contain one", () => {
-    expect(splitDomainUser("A\\B\\c")).toEqual({ domain: "A\\B", user: "c" });
-  });
-
-  it("treats a bare name and a leading backslash as no domain", () => {
-    expect(splitDomainUser("alice")).toEqual({ domain: null, user: "alice" });
-    expect(splitDomainUser("")).toEqual({ domain: null, user: "" });
-    expect(splitDomainUser("\\alice")).toEqual({ domain: null, user: "alice" });
-  });
-});
+import {
+  describeLogon,
+  joinDomainUser,
+  logonAccount,
+  logonLine,
+  promptStart,
+  type LogonAccount,
+} from "./credentials";
 
 describe("joinDomainUser", () => {
   it("qualifies a bare name", () => {
@@ -78,5 +60,72 @@ describe("promptStart", () => {
     const previous = { username: null, domain: null, save: true };
     expect(promptStart("alex", previous)).toEqual({ username: "alex", domain: "", save: true });
     expect(promptStart("alex", { ...previous, username: "  " }).username).toBe("alex");
+  });
+});
+
+describe("logonAccount", () => {
+  // The same table as the `logon_account` tests in
+  // crates/rdp-auth/src/identity.rs. Change both or neither: the line under
+  // the User name box must say what the connect really sends.
+  const vectors: [string, string | null, string | null, LogonAccount][] = [
+    ["CORP\\alice", "OTHER", "SAVED", { user: "alice", domain: "CORP", from: "userName" }],
+    ["alice", "CORP", "SAVED", { user: "alice", domain: "CORP", from: "preferred" }],
+    ["alice", null, "SAVED", { user: "alice", domain: "SAVED", from: "fallback" }],
+    ["alice", "", "", { user: "alice", domain: "", from: "nowhere" }],
+    ["alice@corp.example", "CORP", "SAVED", { user: "alice@corp.example", domain: "", from: "principal" }],
+    [".\\alice", "CORP", null, { user: "alice", domain: ".", from: "userName" }],
+    ["DOMAIN\\user@corp", null, null, { user: "user@corp", domain: "DOMAIN", from: "userName" }],
+    ["CORP\\", null, null, { user: "", domain: "CORP", from: "userName" }],
+  ];
+  for (const [box, preferred, fallback, want] of vectors) {
+    it(`reads ${JSON.stringify(box)} with ${preferred} then ${fallback}`, () => {
+      expect(logonAccount(box, preferred, fallback)).toEqual(want);
+    });
+  }
+
+  it("cuts at the first backslash, as Rust does", () => {
+    // A name may hold a backslash of its own, but the logon cuts at the
+    // first, and the line has to agree with the logon.
+    expect(logonAccount("A\\B\\c", null, null)).toEqual({ user: "B\\c", domain: "A", from: "userName" });
+  });
+
+  it("reads a leading backslash as no prefix", () => {
+    expect(logonAccount("\\alice", "CORP", null)).toEqual({ user: "alice", domain: "CORP", from: "preferred" });
+  });
+});
+
+describe("describeLogon", () => {
+  it("names the domain", () => {
+    expect(describeLogon(logonAccount("CORP\\alice", null, null))).toBe("Signs in as alice on domain CORP.");
+    expect(describeLogon(logonAccount("alice", "OTHER", null))).toBe("Signs in as alice on domain OTHER.");
+  });
+
+  it("says a principal name carries its domain", () => {
+    expect(describeLogon(logonAccount("alice@corp.example", "CORP", null))).toBe(
+      "Signs in as alice@corp.example. The domain is part of the name.",
+    );
+  });
+
+  it("calls a dot or no domain a local account", () => {
+    const local = "Signs in as alice, a local account on the remote computer.";
+    expect(describeLogon(logonAccount(".\\alice", null, null))).toBe(local);
+    expect(describeLogon(logonAccount("alice", null, null))).toBe(local);
+  });
+
+  it("asks for a user name when there is none", () => {
+    expect(describeLogon(logonAccount("", "CORP", null))).toBe("Type a user name.");
+    expect(describeLogon(logonAccount("CORP\\", null, null))).toBe("Type a user name.");
+  });
+
+  it("shows no line for SSH, where corp\\alice is a literal user", () => {
+    expect(logonLine("ssh", "corp\\alice", "CORP", null)).toBeNull();
+  });
+
+  it("shows no line for VNC, which sends no domain", () => {
+    expect(logonLine("vnc", "alice", "CORP", null)).toBeNull();
+  });
+
+  it("shows the line for RDP", () => {
+    expect(logonLine("rdp", "alice", "CORP", null)).toBe("Signs in as alice on domain CORP.");
   });
 });

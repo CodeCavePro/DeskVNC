@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-move-login-to-vault"
+description = "Enables the move_login_to_vault command without any pre-configured scope."
+commands.allow = ["move_login_to_vault"]
+
+[[permission]]
+identifier = "deny-move-login-to-vault"
+description = "Denies the move_login_to_vault command without any pre-configured scope."
+commands.deny = ["move_login_to_vault"]

@@ -1,5 +1,5 @@
 /** Add/Edit host dialog with progressive disclosure (PRD/11 §3.3). */
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type {
   HostGroup,
   HostProfile,
@@ -7,19 +7,25 @@ import type {
   OsHint,
   ProtocolKind,
   QualityPreset,
+  SaveOutcome,
   ScalingMode,
+  SecretChange,
+  SignInPlan,
   SshTunnelSettings,
 } from "../lib/types";
 import {
   DEFAULT_PORT,
   HOST_PROTOCOLS,
+  blankHostProfile,
   blankSshTunnel,
   hostProtocol,
+  isSignInError,
   parseSshTunnel,
   protocolName,
+  serializeSshTunnel,
 } from "../lib/types";
 import type { RdpGateway, RdpResolution, RdpSettings } from "../lib/rdp";
-import { blankGateway } from "../lib/rdp";
+import { blankGateway, serializeRdpSettings } from "../lib/rdp";
 import { rdpDefaults } from "../lib/rdpDefaults";
 import {
   blankRdpSettings,
@@ -29,31 +35,33 @@ import {
   RDP_MIN_DIM,
 } from "../lib/rdp";
 import type { MultiplexerKind, SshAuthKind, SshSettings } from "../lib/ssh";
-import { blankSshSettings, parseSshSettings } from "../lib/ssh";
+import { blankSshSettings, parseSshSettings, serializeSshSettings } from "../lib/ssh";
 import { sshDefaults } from "../lib/sshDefaults";
-import type { LocalKeys } from "../lib/tauri";
-import {
-  hasSavedPassword,
-  pickPrivateKeyFile,
-  savedUserNames,
-  sshListLocalKeys,
-  sshListWslDistros,
-} from "../lib/tauri";
-import { MOCK_LOCAL_KEYS, useMockData } from "../lib/mock";
-import { portOnProtocolChange, portWasTouched, vncTakesUsername } from "../lib/hostDraft";
+import { sshListWslDistros } from "../lib/tauri";
+import { portOnProtocolChange, portWasTouched } from "../lib/hostDraft";
 import { parseConnectTarget } from "../lib/address";
+import { joinDomainUser } from "../lib/credentials";
 import {
-  blankSavedCredential,
-  credentialFits,
-  credentialsFor,
-  describeCredential,
-  listSavedCredentials,
-  saveSavedCredential,
-  type SavedCredential,
-  type SavedCredentialKind,
-} from "../lib/savedCredentials";
+  deleteOwnLoginFor,
+  pendingChangeItems,
+  signInButtonLabel,
+  signInDraftFor,
+  signInDraftForProtocol,
+  signInErrorText,
+  signInPlan,
+  signInProblem,
+  undoPendingChange,
+  withHostAddress,
+  withNeedsChoice,
+  withSignInError,
+  type PlanContext,
+  type SignInDraft,
+} from "../lib/signIn";
 import { Dialog, Select } from "./primitives";
-import { macSessionOptions, parseMacSessionPref, type MacSessionPref } from "../lib/macSession";
+import { Field, KeyFileField } from "./LoginFields";
+import { PendingChanges } from "./PendingChanges";
+import { SignInSection, useSignInData, type SignInLoaded } from "./SignInSection";
+import { macSessionOptions, parseMacSessionPref, storeMacSessionPref, type MacSessionPref } from "../lib/macSession";
 import { IconChevronDown, IconChevronRight } from "./icons";
 import { classNames } from "../lib/util";
 import { t, useT } from "../i18n";
@@ -67,7 +75,6 @@ export interface HostDraft {
   groupId: string | null;
   tagIds: string[];
   osHint: OsHint;
-  password: string;
   hasPassword: boolean;
   securityPref: string | null;
   /** macOS Screen Sharing: which session to take when someone is at the Mac. */
@@ -79,7 +86,7 @@ export interface HostDraft {
   /** Parsed `sshTunnel` blob; `null` when the host has never configured one. */
   sshTunnel: SshTunnelSettings | null;
   /**
-   * SSH passphrase (or key passphrase) to save. Like `password`, write-only:
+   * The SSH tunnel's passphrase (or key passphrase) to save. Write-only:
    * empty means "leave whatever is in the keychain alone", and nothing stored
    * is ever read back into the dialog.
    */
@@ -101,15 +108,12 @@ export interface HostDraft {
   /** Parsed `rdpSettings` blob; `null` for a VNC host. */
   rdp: RdpSettings | null;
   /**
-   * RDP account name, written on save alongside the password.
-   *
-   * Seeded blank, then filled in for a saved host from `saved_user_names`
-   * once the dialog opens. A blank box still means "keep what is stored",
-   * the same as the password box, which is never filled in.
+   * RDP account name. Only the importer sets it, with `rdpDomain`, from the
+   * file's `username:s:`; the editor folds the two into the one User name
+   * box when it opens. Save sends the box through the plan, not this.
    */
   rdpUser: string;
-  /** Logon domain, part of the stored credential rather than the profile
-   *  blob's `domain`. Blank means "leave what is stored alone". */
+  /** The logon domain the importer split off, folded into User name on open. */
   rdpDomain: string;
   /**
    * The RD Gateway account's password, for a gateway with an account of its
@@ -121,37 +125,21 @@ export interface HostDraft {
   /** Parsed `sshSettings` blob; `null` for a non-SSH host. */
   ssh: SshSettings | null;
   /**
-   * SSH account name, written on save alongside the password as
-   * `StoredCredentials.sshUser`.
-   *
-   * Seeded BLANK even for a saved host, for the same reason `rdpUser` is:
-   * there is no `get_password`, so blank carries the "leave what is stored
-   * alone" affordance rather than "connect as nobody". An empty value here
-   * is also a legitimate END state, not just a placeholder: the Rust side
-   * reads a blank `sshUser` as "the same account as this computer", so a
-   * host that never sets this field is not missing anything.
-   */
-  sshUser: string;
-  /**
-   * VNC account name, for the security types that sign in with one (see
-   * `vncTakesUsername`), written on save as `StoredCredentials.vencryptUser`.
-   *
-   * Seeded BLANK even for a saved host, for the same reason `rdpUser` is.
-   * Blank is also a legitimate end state: the connect path then asks for the
-   * name at the prompt, as it always has.
-   */
-  vncUser: string;
-  /**
    * UI-only: the user has deliberately set the port, so switching protocol
    * must not move it. Never persisted.
    */
   portTouched?: boolean;
   /**
    * The saved credential this host signs in with, or null for one it keeps
-   * itself. While set, the user name and password boxes above are not shown
-   * and not saved.
+   * itself. What the host opened with; on Save it follows the plan.
    */
   credentialId: string | null;
+  /**
+   * The Sign in section: where the login is kept, which one it is and what
+   * was typed into it. `lib/signIn.ts` turns it into the one plan a Save
+   * sends, so the section, the pending changes and the button agree.
+   */
+  signIn: SignInDraft;
 }
 
 export function draftFromHost(h: HostProfile | null, prefill?: Partial<HostDraft>): HostDraft {
@@ -165,7 +153,6 @@ export function draftFromHost(h: HostProfile | null, prefill?: Partial<HostDraft
     groupId: h?.groupId ?? null,
     tagIds: h?.tags ?? [],
     osHint: h?.osHint ?? prefill?.osHint ?? "unknown",
-    password: "",
     hasPassword: h?.hasPassword ?? false,
     securityPref: h?.securityPref ?? null,
     macSession: parseMacSessionPref(h?.macSession),
@@ -187,11 +174,79 @@ export function draftFromHost(h: HostProfile | null, prefill?: Partial<HostDraft
     rdpDomain: "",
     rdgPassword: "",
     ssh: protocol === "ssh" ? (parseSshSettings(h?.sshSettings) ?? newSshSettings()) : null,
-    sshUser: "",
-    vncUser: "",
     portTouched: portWasTouched(h),
     credentialId: h?.credentialId ?? null,
+    // The logins and the keychain's names are not here yet; the editor opens
+    // the draft again once they have arrived (`useSignInData`).
+    signIn: signInDraftForProtocol(signInDraftFor(h, [], null), protocol),
   };
+}
+
+/**
+ * The host row a Save writes, from the draft. A saved host starts from the
+ * row as the library has it, so what the editor does not show (its pin, its
+ * thumbnail, its counters) goes back as it was.
+ */
+export function hostProfileFromDraft(draft: HostDraft, saved?: HostProfile | null): HostProfile {
+  const base = saved ?? blankHostProfile(draft.protocol);
+  return {
+    ...base,
+    id: draft.id ?? base.id,
+    friendlyName: draft.friendlyName,
+    address: draft.address,
+    port: draft.port,
+    groupId: draft.groupId,
+    osHint: draft.osHint,
+    securityPref: draft.securityPref,
+    macSession: draft.protocol === "vnc" ? storeMacSessionPref(draft.macSession) : null,
+    qualityPref: draft.qualityPref,
+    scalingMode: draft.scalingMode,
+    keyboardMode: draft.keyboardMode,
+    passthrough: draft.passthrough,
+    sshTunnel: serializeSshTunnel(draft.sshTunnel),
+    wolMac: draft.wolMac,
+    tags: draft.tagIds,
+    hasPassword: draft.hasPassword,
+    protocol: draft.protocol,
+    // An untouched settings object stores null, so the column only fills
+    // once the user actually changes something and the Rust side keeps
+    // applying its own defaults.
+    rdpSettings: draft.protocol === "rdp" ? serializeRdpSettings(draft.rdp) : null,
+    sshSettings: draft.protocol === "ssh" ? serializeSshSettings(draft.ssh) : null,
+    credentialId: draft.credentialId,
+  };
+}
+
+/** What one Save sends to `save_host_sign_in`, built by the editor. */
+export interface HostSave {
+  host: HostProfile;
+  plan: SignInPlan;
+  deleteOwnLogin: boolean;
+  gatewayPassword?: SecretChange;
+  tunnelPassphrase?: SecretChange;
+}
+
+/**
+ * The user name the importer split off a `.rdp` file, in the one User name
+ * box. The file's own domain stays in the .rdp settings and is said on the
+ * line under the box, so it is not written into the name a second time.
+ */
+function importedUserName(draft: HostDraft): string {
+  const fileDomain = draft.rdp?.domain?.trim() ?? "";
+  const domain = draft.rdpDomain.trim();
+  if (fileDomain && domain.toLowerCase() === fileDomain.toLowerCase()) return draft.rdpUser;
+  return joinDomainUser(domain || null, draft.rdpUser);
+}
+
+/** The draft the editor opens with: an import's user name goes into Sign in. */
+function openingDraft(draft: HostDraft): HostDraft {
+  if (draft.id || !draft.rdpUser || draft.signIn.userName) return draft;
+  return { ...draft, signIn: { ...draft.signIn, userName: importedUserName(draft), userNameTouched: true } };
+}
+
+/** A typed secret as a change: blank keeps what is stored. */
+function typedSecret(value: string): SecretChange | undefined {
+  return value ? { action: "set", value } : undefined;
 }
 
 /** A note from the importer, which writes them in lower case for joining,
@@ -232,81 +287,53 @@ function securityIsOn(d: HostDraft): boolean {
  */
 interface ProtocolCaps {
   /**
-   * Has a remote desktop picture. Quality, scaling, keyboard mode, the RFB
-   * security type, the "capture system shortcuts" default, and (through
-   * `RdpOptionsSection`) the display and resolution settings all describe
-   * how a picture is drawn or controlled. None of it means anything to a
-   * terminal, which has neither a picture nor a cursor.
+   * Has a remote desktop picture. Quality, scaling, keyboard mode, the
+   * "capture system shortcuts" default, and (through `RdpOptionsSection`)
+   * the display and resolution settings all describe how a picture is drawn
+   * or controlled. None of it means anything to a terminal, which has
+   * neither a picture nor a cursor.
    */
   graphical: boolean;
-  /** RFB security type negotiation, VNC's own. RDP negotiates its own
-   *  security below (see `SecuritySection`), and SSH's transport security
-   *  is not a setting this app exposes a knob for. */
+  /** RFB, VNC's own wire protocol: its security type is in Sign in, and the
+   *  Mac session choice is in Advanced. */
   rfbSecurity: boolean;
-  /** A logon account name field, always. VNC has one only for some security
-   *  types, which `vncTakesUsername` decides from the draft. */
-  username: boolean;
-  /** A separate logon domain field, alongside username. */
-  domain: boolean;
 }
 
 const PROTOCOL_CAPS: Record<ProtocolKind, ProtocolCaps> = {
-  boundary: { graphical: true, rfbSecurity: false, username: false, domain: false },
-  vnc: { graphical: true, rfbSecurity: true, username: false, domain: false },
-  rdp: { graphical: true, rfbSecurity: false, username: true, domain: true },
-  ssh: { graphical: false, rfbSecurity: false, username: true, domain: false },
+  boundary: { graphical: true, rfbSecurity: false },
+  vnc: { graphical: true, rfbSecurity: true },
+  rdp: { graphical: true, rfbSecurity: false },
+  ssh: { graphical: false, rfbSecurity: false },
 };
-
-/**
- * The three ways to sign in to an SSH host, in the order people actually
- * reach for them. Password and key file come first because they are the two
- * everybody knows; the agent is last because it is the one that needs
- * nothing typed and nothing chosen, so it is the one nobody goes looking for.
- */
-const SSH_AUTH_CHOICES: ReadonlyArray<SshAuthKind> = ["password", "key-file", "agent"];
-
-/** The picker's "make a new one" entry; never a credential id. */
-const NEW_CREDENTIAL = "__new__";
-
-/** The button text for an SSH auth choice, in the language in use. */
-function sshAuthLabel(kind: SshAuthKind): string {
-  switch (kind) {
-    case "password":
-      return t("Password");
-    case "key-file":
-      return t("Key file");
-    case "agent":
-      return t("SSH agent");
-  }
-}
-
-/** The hint under the SSH auth choice, in the language in use. */
-function sshAuthHint(kind: SshAuthKind): string {
-  switch (kind) {
-    case "password":
-      return t("The password for your account on that computer, kept in your system keychain.");
-    case "key-file":
-      return t("A private key on this computer. It is read when you connect and never leaves this machine.");
-    case "agent":
-      return t("Uses your running ssh-agent, Pageant, or the Windows OpenSSH pipe. Stores nothing.");
-  }
-}
 
 export function HostDialog({
   draft: initial,
   groups,
   tags,
+  hosts = [],
   onSave,
   onClose,
 }: {
   draft: HostDraft;
   groups: HostGroup[];
   tags: HostTag[];
-  onSave: (draft: HostDraft) => void;
+  /**
+   * The library, to say which other hosts share a login and to save a host
+   * with the fields the editor does not show. Optional because a caller
+   * outside the library has none to give.
+   */
+  hosts?: HostProfile[];
+  /**
+   * Save the host. `draft` carries the plain fields; `save` is the one
+   * `save_host_sign_in` call this Save means. A returned `needsChoice` keeps
+   * the editor open with the question in it; a rejection keeps it open with
+   * the error under Sign in.
+   */
+  onSave: (draft: HostDraft, save: HostSave) => void | Promise<SaveOutcome | void>;
   onClose: () => void;
 }): ReactNode {
   const t = useT();
-  const [d, setD] = useState<HostDraft>(initial);
+  const [d, setD] = useState<HostDraft>(() => openingDraft(initial));
   // Open Advanced when the dialog arrives with a MAC the user never typed, // discovery filled it in, and a value silently folded away is one the user
   // can neither check nor correct. An enabled SSH tunnel opens it too: it
   // changes how every connection is made and should not be editable only for
@@ -328,53 +355,70 @@ export function HostDialog({
   // remember it exists.
   const [security, setSecurity] = useState(() => securityIsOn(initial));
   const [touched, setTouched] = useState(false);
+  // A Save in flight. Cancel, Escape and the close button wait for it: a
+  // Bitwarden item may be half made, and closing would forget which one.
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const live = useRef(true);
+  useEffect(
+    () => () => {
+      live.current = false;
+    },
+    [],
+  );
 
-  const set = (patch: Partial<HostDraft>): void => setD((prev) => ({ ...prev, ...patch }));
-
-  // Saved credentials, for the picker. Loaded once; one made from here is
-  // added to the list as it is saved.
-  const [saved, setSaved] = useState<SavedCredential[]>([]);
-  const [loaded, setLoaded] = useState(false);
-  const [creating, setCreating] = useState(false);
-  useEffect(() => {
-    let live = true;
-    void listSavedCredentials().then((list) => {
-      if (!live) return;
-      setSaved(list);
-      setLoaded(true);
+  // The Address and Port an [Add to the item] was for: once either changes,
+  // the item is no longer being given this host's address.
+  const set = (patch: Partial<HostDraft>): void =>
+    setD((prev) => {
+      const next = { ...prev, ...patch };
+      if (patch.address !== undefined || patch.port !== undefined) {
+        next.signIn = withHostAddress(next.signIn, next.address, next.port);
+      }
+      return next;
     });
-    return () => {
-      live = false;
-    };
-  }, []);
+  const setSignIn = (next: SignInDraft): void => {
+    setError(null);
+    setD((prev) => ({ ...prev, signIn: next }));
+  };
 
-  // A saved host shows the account names it signs in with. They start blank
-  // in the draft and arrive a moment later from the keychain; a box the user
-  // has already typed in is left alone. Whether a password is saved is asked
-  // of the keychain too: the library's flag was not set by an editor save
-  // before 0.29.1, so it can say "none" for a password that is there.
-  useEffect(() => {
-    if (!initial.id) return;
-    let live = true;
-    if (initial.protocol !== "boundary") {
-      void hasSavedPassword(initial.id, initial.protocol).then((saved) => {
-        if (live && saved) setD((prev) => ({ ...prev, hasPassword: true }));
+  const saved = d.id ? (hosts.find((h) => h.id === d.id) ?? null) : null;
+
+  // The logins and the host's own names arrive a moment after the editor
+  // opens. A draft nobody has touched yet opens again on them; one already
+  // changed keeps its changes and only learns what the host had.
+  const onLoaded = useCallback(
+    (loaded: SignInLoaded) => {
+      setD((prev) => {
+        const hasPassword = prev.hasPassword || loaded.hostHasPassword;
+        if (!initial.id) return { ...prev, hasPassword };
+        const row = hostProfileFromDraft({ ...initial, hasPassword }, saved);
+        let fresh = signInDraftFor(row, loaded.credentials, loaded.own);
+        if (prev.protocol !== hostProtocol(row)) fresh = signInDraftForProtocol(fresh, prev.protocol);
+        const s = prev.signIn;
+        const untouched = s.keptIn === "deskvnc" && s.login === "host" && s.item === null && s.move === null;
+        const signIn = untouched
+          ? {
+              ...fresh,
+              ...(s.userNameTouched ? { userName: s.userName, userNameTouched: true } : {}),
+              ...(s.passwordTouched ? { password: s.password, passwordTouched: true } : {}),
+              ...(s.passphraseTouched ? { passphrase: s.passphrase, passphraseTouched: true } : {}),
+            }
+          : {
+              ...s,
+              ownNames: fresh.ownNames,
+              ownUserName: fresh.ownUserName,
+              hadOwnLogin: fresh.hadOwnLogin,
+              initial: fresh.initial,
+            };
+        return { ...prev, hasPassword, signIn };
       });
-    }
-    void savedUserNames(initial.id).then((names) => {
-      if (!live || !names) return;
-      setD((prev) => ({
-        ...prev,
-        vncUser: prev.vncUser || names.vncUser || "",
-        rdpUser: prev.rdpUser || names.rdpUser || "",
-        rdpDomain: prev.rdpDomain || names.rdpDomain || "",
-        sshUser: prev.sshUser || names.sshUser || "",
-      }));
-    });
-    return () => {
-      live = false;
-    };
-  }, [initial.id, initial.protocol]);
+    },
+    // The host the editor opened on, once.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+  const data = useSignInData({ hostId: initial.id ?? null, protocol: initial.protocol, signIn: d.signIn, onLoaded });
 
   // `isRdp` still names one protocol on purpose: it only selects between the
   // two GRAPHICAL protocols' own quirks (RdpOptionsSection, SecuritySection,
@@ -385,22 +429,10 @@ export function HostDialog({
   const isSsh = d.protocol === "ssh";
   const isBoundary = d.protocol === "boundary";
   const caps = PROTOCOL_CAPS[d.protocol];
-  // Keyed on `rfbSecurity` rather than on the protocol's name: the security
-  // type is what decides whether an RFB logon has an account in it.
-  const showVncUser = caps.rfbSecurity && vncTakesUsername(d.securityPref, d.osHint);
   const rdp = d.rdp ?? blankRdpSettings();
   const setRdp = (patch: Partial<RdpSettings>): void => set({ rdp: { ...rdp, ...patch } });
   const ssh = d.ssh ?? blankSshSettings();
   const setSsh = (patch: Partial<SshSettings>): void => set({ ssh: { ...ssh, ...patch } });
-  // Boundary signs in its own way, so it has no picker.
-  const credCaps = d.protocol === "vnc" || d.protocol === "rdp" || d.protocol === "ssh";
-  const offered = credentialsFor(saved, d.protocol);
-  const named = d.credentialId ? saved.find((c) => c.id === d.credentialId) : undefined;
-  const linked = credCaps && named && credentialFits(named, d.protocol) ? named : null;
-  // Named but not usable: the credential was deleted, or the host was
-  // switched to a protocol it does not fit. Said under the picker.
-  // Only once the list has arrived, so a slow answer is not a deletion.
-  const staleLink = loaded && Boolean(d.credentialId) && !linked;
 
   /**
    * Switching protocol reorganises the form, so it also has to move the port,
@@ -418,6 +450,9 @@ export function HostDialog({
       // Prefilled, not forced: xrdp on Linux exists, and so does a Mac with
       // an RDP server on it.
       osHint: to === "rdp" && d.osHint === "unknown" ? "windows" : d.osHint,
+      // The section keeps what still fits and lets go of what does not: a
+      // key login on a host that is no longer SSH, Bitwarden for Boundary.
+      signIn: signInDraftForProtocol(d.signIn, to),
     });
   };
 
@@ -431,32 +466,76 @@ export function HostDialog({
   );
 
   const addressError = touched && !parsed.ok ? parsed.error : null;
+  const address = parsed.ok ? parsed.target.address : "";
 
-  const canSave = parsed.ok;
+  const ctx: PlanContext = {
+    protocol: d.protocol,
+    hostId: d.id ?? null,
+    hosts,
+    credentials: data.credentials,
+    provider: data.provider,
+    description: data.description,
+    destinations: data.destinations,
+    address: address || d.address.trim(),
+    port: d.port,
+    running,
+  };
+  const problem = data.loaded ? signInProblem(d.signIn, ctx) : null;
+  const changes = data.loaded ? pendingChangeItems(d.signIn, ctx) : [];
 
-  const submit = (): void => {
+  const canSave = parsed.ok && data.loaded && problem === null && !running;
+
+  const submit = async (): Promise<void> => {
     setTouched(true);
-    if (!parsed.ok) return;
+    if (!canSave || !parsed.ok) return;
     // Saving straight from the keyboard skips the blur that normalizes the
     // address, so it is normalized here too rather than only on the way out
     // of the field.
-    const address = parsed.target.address;
-    const name = d.friendlyName.trim() || address;
-    onSave({ ...d, address, friendlyName: name, credentialId: staleLink ? null : d.credentialId });
+    const at = parsed.target.address;
+    const name = d.friendlyName.trim() || at;
+    const base: HostDraft = { ...d, address: at, friendlyName: name };
+    const plan = signInPlan(d.signIn, hostProfileFromDraft(base, saved), ctx);
+    const credentialId =
+      plan.source === "credential" ? plan.credentialId : plan.source === "host" ? null : d.signIn.initial.credentialId;
+    const draft: HostDraft = { ...base, credentialId };
+    const save: HostSave = {
+      host: hostProfileFromDraft(draft, saved),
+      plan,
+      deleteOwnLogin: deleteOwnLoginFor(d.signIn, plan),
+      gatewayPassword: isRdp ? typedSecret(d.rdgPassword) : undefined,
+      tunnelPassphrase: isSsh ? undefined : typedSecret(d.sshPassphrase),
+    };
+    setError(null);
+    setRunning(true);
+    try {
+      const outcome = await onSave(draft, save);
+      if (outcome && outcome.status === "needsChoice") {
+        if (live.current) setD((prev) => ({ ...prev, signIn: withNeedsChoice(prev.signIn, outcome) }));
+      }
+    } catch (err) {
+      if (!live.current) return;
+      if (isSignInError(err)) {
+        setD((prev) => ({ ...prev, signIn: withSignInError(prev.signIn, err) }));
+        setError(signInErrorText(err));
+      } else {
+        setError(String(err));
+      }
+    } finally {
+      if (live.current) setRunning(false);
+    }
   };
 
   return (
     <Dialog
       title={d.id ? t("Edit Host") : t("New Host")}
-      // Escape in the credential dialog on top must close that one only.
-      onClose={creating ? () => {} : onClose}
+      onClose={running ? () => {} : onClose}
       width={540}
     >
       <form
         className="space-y-4"
         onSubmit={(e) => {
           e.preventDefault();
-          submit();
+          void submit();
         }}
       >
         {d.importNotes && d.importNotes.length > 0 ? (
@@ -578,231 +657,22 @@ export function HostDialog({
         </div>
 
         {/*
-          A saved credential, picked once and shared by every host that names
-          it (issue #98). Only the ones this protocol can use are offered. With
-          one chosen, the host's own user name and password boxes go away:
-          they would be ignored, and a box that is ignored is a lie.
+          Everything about signing in, in one place under the address: how,
+          where the login is kept, which login, and its boxes. Nothing opens
+          on top of the editor for it.
         */}
-        {credCaps ? (
-          <Field
-            label={t("Credential")}
-            hint={
-              linked
-                ? `${describeCredential(linked)} ${t("Changing {name} changes it for every host that uses it.", { name: linked.name })}`
-                : staleLink
-                  ? t("The saved credential this host used is gone or does not work with this protocol. Pick another, or enter one for this host.")
-                  : offered.length === 0
-                    ? t("Save a user name and password (or an SSH key) once and pick it here for any number of hosts.")
-                    : t("Pick a saved credential, or enter a user name and password for this host only.")
-            }
-          >
-            <Select
-              aria-label={t("Credential")}
-              value={linked ? linked.id : ""}
-              onChange={(e) => {
-                const v = e.target.value;
-                if (v === NEW_CREDENTIAL) {
-                  setCreating(true);
-                  return;
-                }
-                set({ credentialId: v || null });
-              }}
-            >
-              <option value="">{t("Enter for this host only")}</option>
-              {offered.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
-              <option value={NEW_CREDENTIAL}>{t("New saved credential…")}</option>
-            </Select>
-          </Field>
-        ) : null}
-
-        {linked ? null : (
-          <>
-        {/*
-          The logon fields are driven by capability, not by protocol name:
-          RDP needs a user name and, for a directory account, a domain; SSH
-          needs only a user name, and treats a blank one as "the same account
-          as this computer" rather than as something it has to guess. VNC
-          only has an account when its security type signs in with one, Apple
-          Screen Sharing above all, so its field comes and goes with that
-          choice. A logon is user first, so the name field sits above the
-          password rather than beside the security type.
-        */}
-        {showVncUser ? (
-          <Field
-            label={t("User name")}
-            hint={
-              d.hasPassword && !d.vncUser
-                ? t("Leave blank to keep the saved one.")
-                : t("Leave blank to be asked when you connect")
-            }
-          >
-            <input
-              className="field"
-              value={d.vncUser}
-              placeholder={
-                d.hasPassword
-                  ? t("(unchanged)")
-                  : d.osHint === "macos"
-                    ? t("Your account on that Mac")
-                    : t("Optional")
-              }
-              autoComplete="off"
-              autoCapitalize="none"
-              autoCorrect="off"
-              spellCheck={false}
-              onChange={(e) => set({ vncUser: e.target.value })}
-            />
-          </Field>
-        ) : null}
-        {caps.username ? (
-          caps.domain ? (
-            <div className="grid grid-cols-2 gap-3">
-              <Field
-                label={t("User name")}
-                hint={
-                  d.hasPassword && !d.rdpUser
-                    ? t("Leave blank to keep the saved one.")
-                    : t("The account to sign in with")
-                }
-              >
-                <input
-                  className="field"
-                  value={d.rdpUser}
-                  placeholder={d.hasPassword ? t("(unchanged)") : t("Administrator")}
-                  autoComplete="off"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  onChange={(e) => set({ rdpUser: e.target.value })}
-                />
-              </Field>
-              {/*
-                The hint is doing real work. Splitting a UPN into a domain is
-                the classic way to break an Entra ID sign-in, and nothing in
-                this app will do it for the user, so the field has to say when
-                to leave itself empty.
-              */}
-              <Field
-                label={t("Domain")}
-                hint={t("Leave blank for a local account, or if your user name is already an email-style name like you@company.com.")}
-              >
-                <input
-                  className="field"
-                  value={d.rdpDomain}
-                  placeholder={t("Optional")}
-                  autoComplete="off"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  onChange={(e) => set({ rdpDomain: e.target.value })}
-                />
-              </Field>
-            </div>
-          ) : (
-            <Field
-              label={t("User name")}
-              hint={
-                d.hasPassword && !d.sshUser
-                  ? t("Leave blank to keep the saved one.")
-                  : t("Leave blank to sign in as the same user as this computer")
-              }
-            >
-              <input
-                className="field"
-                value={d.sshUser}
-                placeholder={d.hasPassword ? t("(unchanged)") : t("Same as this computer")}
-                autoComplete="off"
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
-                onChange={(e) => set({ sshUser: e.target.value })}
-              />
-            </Field>
-          )
-        ) : null}
-
-        {/*
-          A password or a key: that is the whole question, and for an SSH host
-          it is the second thing anybody decides after the address. It used to
-          live inside Advanced, under a heading about agents, which meant the
-          ordinary "I use a key for this box" case was three clicks and a
-          typed path away and looked like an expert setting. It sits in the
-          main form now, directly above the secret it decides the meaning of.
-        */}
-        {isSsh ? (
-          <Field label={t("Sign in with")} hint={sshAuthHint(ssh.auth)}>
-            <div
-              className="flex gap-1 rounded-md border border-subtle p-0.5"
-              role="radiogroup"
-              aria-label={t("SSH authentication")}
-            >
-              {SSH_AUTH_CHOICES.map((kind) => (
-                <button
-                  key={kind}
-                  type="button"
-                  role="radio"
-                  aria-checked={ssh.auth === kind}
-                  className={classNames(
-                    "flex-1 rounded-sm px-3 py-1.5 text-sm",
-                    ssh.auth === kind
-                      ? "bg-accent/12 font-medium text-accent"
-                      : "text-secondary hover:text-primary",
-                  )}
-                  onClick={() => setSsh({ auth: kind })}
-                >
-                  {sshAuthLabel(kind)}
-                </button>
-              ))}
-            </div>
-          </Field>
-        ) : null}
-
-        {isSsh && ssh.auth === "key-file" ? (
-          <KeyFileField value={ssh.keyPath} onChange={(keyPath) => setSsh({ keyPath })} />
-        ) : null}
-
-        {/*
-          An agent holds the secret itself, so there is nothing to type here
-          and an empty box would only invite somebody to put their login
-          password in it. Every other choice needs one secret, and it is the
-          same keychain slot either way: an account password for password
-          auth, the key's passphrase for a key file. The Rust side reads that
-          one slot as whichever the auth kind says it is, so the label is what
-          has to change, not the storage.
-        */}
-        {isSsh && ssh.auth === "agent" ? null : (
-          <Field
-            label={
-              isSsh && ssh.auth === "key-file"
-                ? t("Key passphrase")
-                : isBoundary
-                  ? t("Unattended password")
-                  : t("Password")
-            }
-            hint={
-              d.hasPassword && !d.password
-                ? t("A secret is saved in your system keychain. Leave blank to keep it.")
-                : isSsh && ssh.auth === "key-file"
-                  ? t("Only needed if the key itself is protected. Stored in your system keychain, never in a file.")
-                  : t("Stored in your system keychain, never in a file")
-            }
-          >
-            <input
-              className="field"
-              type="password"
-              value={d.password}
-              placeholder={d.hasPassword ? t("••••••••  (unchanged)") : t("Optional")}
-              autoComplete="off"
-              onChange={(e) => set({ password: e.target.value })}
-            />
-          </Field>
-        )}
-          </>
-        )}
+        <SignInSection
+          host={d}
+          address={address}
+          onHost={set}
+          signIn={d.signIn}
+          onSignIn={setSignIn}
+          data={data}
+          ctx={ctx}
+          hosts={hosts}
+          error={error}
+          running={running}
+        />
 
         <div className="grid grid-cols-2 gap-3">
           <Field label={t("Group")}>
@@ -875,36 +745,16 @@ export function HostDialog({
           {advanced ? (
             <div className="space-y-4 border-t border-subtle p-3">
               {/*
-                Security type, Quality, Scaling and Keyboard mode all describe
-                a remote PICTURE: how it is negotiated, compressed, fitted to
-                the window, and typed into. None of that exists for a
-                terminal, so the whole block is gated on `caps.graphical`
-                rather than repeating that gate on every field inside it.
+                Quality, Scaling and Keyboard mode all describe a remote
+                PICTURE: how it is compressed, fitted to the window, and typed
+                into. None of that exists for a terminal, so the whole block
+                is gated on `caps.graphical` rather than repeating that gate
+                on every field inside it. VNC's security type is in Sign in,
+                because it decides which boxes the login has.
               */}
               {caps.graphical ? (
                 <>
                   <div className="grid grid-cols-2 gap-3">
-                    {/* RFB security types are VNC's own negotiation; RDP's
-                        equivalent is the Security disclosure below. */}
-                    {caps.rfbSecurity ? (
-                      <Field label={t("Security type")} hint={t("Auto negotiates the strongest supported")}>
-                        <Select
-                          value={d.securityPref ?? "auto"}
-                          onChange={(e) =>
-                            set({ securityPref: e.target.value === "auto" ? null : e.target.value })
-                          }
-                        >
-                          <option value="auto">{t("Auto")}</option>
-                          <option value="vencrypt-x509">{t("VeNCrypt (TLS + X.509)")}</option>
-                          <option value="ra2">{t("RSA-AES (RA2)")}</option>
-                          <option value="apple-srp-rsa">{t("Apple Screen Sharing (encrypted)")}</option>
-                          <option value="apple-srp">{t("Apple Screen Sharing (SRP)")}</option>
-                          <option value="apple-dh">{t("Apple Screen Sharing (Diffie-Hellman)")}</option>
-                          <option value="vncauth">{t("VNC password only")}</option>
-                          <option value="none">{t("None")}</option>
-                        </Select>
-                      </Field>
-                    ) : null}
                     {caps.rfbSecurity ? (
                       <Field
                         label={t("When someone is using the Mac")}
@@ -1039,7 +889,9 @@ export function HostDialog({
                   onChange={setSsh}
                   host={d.address}
                   port={d.port}
-                  username={d.sshUser}
+                  // Detect signs in as whoever Sign in says, so it reads the
+                  // same account the connection will use.
+                  username={d.signIn.userName}
                   profileId={d.id ?? null}
                 />
               ) : null}
@@ -1065,28 +917,30 @@ export function HostDialog({
           ) : null}
         </div>
 
+        {/* What this Save does beyond the host, said before it is done. */}
+        <PendingChanges
+          lines={changes.map((c) => c.text)}
+          undoable={changes.map((c) => c.undo !== null)}
+          onUndo={(i) => {
+            const undo = changes[i]?.undo;
+            if (undo) setSignIn(undoPendingChange(d.signIn, undo));
+          }}
+        />
+        {problem ? (
+          <p className="text-xs text-tertiary" data-testid="sign-in-problem">
+            {problem}
+          </p>
+        ) : null}
+
         <div className="flex justify-end gap-2.5 pt-1">
-          <button type="button" className="btn-secondary" onClick={onClose}>
+          <button type="button" className="btn-secondary" disabled={running} onClick={onClose}>
             {t("Cancel")}
           </button>
           <button type="submit" className="btn-primary" disabled={!canSave}>
-            {d.id ? t("Save Changes") : t("Add Host")}
+            {signInButtonLabel(d.signIn, !d.id, ctx)}
           </button>
         </div>
       </form>
-      {/* Outside the form: a form inside a form is not one. */}
-      {creating ? (
-          <SavedCredentialDialog
-            initial={blankSavedCredential(d.protocol === "ssh" && ssh.auth === "key-file" ? "ssh-key" : "password")}
-            protocol={d.protocol}
-            onClose={() => setCreating(false)}
-            onSaved={(c) => {
-              setCreating(false);
-              setSaved((prev) => [...prev.filter((x) => x.id !== c.id), c]);
-              set({ credentialId: c.id });
-            }}
-          />
-        ) : null}
     </Dialog>
   );
 }
@@ -1692,142 +1546,6 @@ function SecuritySection({
 }
 
 /** A checkbox with the label-and-hint shape this dialog uses everywhere. */
-/** The select entry that opens the native file dialog. */
-const BROWSE = "__browse__";
-
-/**
- * Choose a private key: pick one this computer already has, or browse for it.
- *
- * This replaced a bare text box that wanted an absolute path typed from
- * memory, which is a fine control for somebody who knows their key is at
- * `~/.ssh/id_ed25519` and a dead end for everybody else. Almost every key on
- * a personal machine is in `~/.ssh`, so the list is nearly always the whole
- * answer; Browse is there for the key on a USB stick, and the path box for
- * the person who would rather type it anyway.
- *
- * The path field appears on its own whenever the chosen key is not one of
- * the listed ones, so a browsed or typed path is always visible and always
- * editable rather than hiding behind a select that cannot represent it.
- */
-function KeyFileField({
-  value,
-  onChange,
-}: {
-  value: string | null;
-  onChange: (path: string | null) => void;
-}): ReactNode {
-  const t = useT();
-  const [found, setFound] = useState<LocalKeys>({ dir: "", keys: [] });
-  // Sticky once the user has gone off-list: cancelling the file dialog, or
-  // typing a path by hand, must not bounce the field back to the list and
-  // silently re-select somebody else's key.
-  const [manual, setManual] = useState(false);
-  // In a plain browser there is no Rust side to ask, so the dev server shows
-  // the same three-state list the real one would, exactly as the library
-  // shows mock hosts.
-  const mock = useMockData();
-
-  useEffect(() => {
-    let live = true;
-    void sshListLocalKeys().then((keys) => {
-      if (!live) return;
-      setFound(mock ? { dir: "/Users/you/.ssh", keys: MOCK_LOCAL_KEYS } : keys);
-    });
-    return () => {
-      live = false;
-    };
-  }, [mock]);
-
-  const path = value ?? "";
-  const chosen = found.keys.find((k) => k.path === path) ?? null;
-  const offList = path !== "" && chosen === null;
-  const showPath = manual || offList || found.keys.length === 0;
-
-  const browse = async (): Promise<void> => {
-    const picked = await pickPrivateKeyFile(found.dir);
-    if (picked) {
-      onChange(picked);
-      setManual(false);
-    }
-  };
-
-  return (
-    <Field
-      label={t("Private key")}
-      hint={
-        chosen?.encrypted
-          ? t("This key is protected by a passphrase. Put the passphrase in the box below and it is kept in your system keychain.")
-          : found.keys.length === 0
-            ? t("An OpenSSH or PuTTY (.ppk) private key on this computer.")
-            : t("Keys found in your .ssh folder, or browse for one somewhere else.")
-      }
-    >
-      <div className="space-y-2">
-        {found.keys.length > 0 ? (
-          <div className="flex gap-2">
-            <Select
-              value={offList || manual ? BROWSE : path}
-              onChange={(e) => {
-                const picked = e.target.value;
-                if (picked === BROWSE) {
-                  setManual(true);
-                  void browse();
-                  return;
-                }
-                setManual(false);
-                onChange(picked || null);
-              }}
-            >
-              <option value="">{t("Choose a key...")}</option>
-              {found.keys.map((k) => (
-                <option key={k.path} value={k.path}>
-                  {keyLabel(k.name, k.kind, k.comment)}
-                </option>
-              ))}
-              <option value={BROWSE}>{t("Another file...")}</option>
-            </Select>
-            <button type="button" className="btn-secondary shrink-0" onClick={() => void browse()}>
-              {t("Browse...")}
-            </button>
-          </div>
-        ) : null}
-        {showPath ? (
-          <div className="flex gap-2">
-            <input
-              className="field mono"
-              value={path}
-              placeholder={t("~/.ssh/id_ed25519")}
-              spellCheck={false}
-              autoCapitalize="none"
-              autoCorrect="off"
-              aria-label={t("Private key path")}
-              onChange={(e) => {
-                setManual(true);
-                onChange(e.target.value || null);
-              }}
-            />
-            {found.keys.length > 0 ? null : (
-              <button
-                type="button"
-                className="btn-secondary shrink-0"
-                onClick={() => void browse()}
-              >
-                {t("Browse...")}
-              </button>
-            )}
-          </div>
-        ) : null}
-      </div>
-    </Field>
-  );
-}
-
-/** `id_ed25519 (ed25519, me@laptop)`: the file name, then whatever else there
- *  is to tell two generated names apart. */
-function keyLabel(name: string, kind: string, comment: string | null): string {
-  const extra = [kind, comment].filter((part) => part && part.length > 0);
-  return extra.length > 0 ? `${name}  (${extra.join(", ")})` : name;
-}
 
 function Check({
   checked,
@@ -2043,197 +1761,5 @@ function ResolutionField({
         </div>
       ) : null}
     </Field>
-  );
-}
-
-function Field({
-  label,
-  hint,
-  error,
-  children,
-}: {
-  label: string;
-  hint?: string;
-  error?: string | null;
-  children: ReactNode;
-}): ReactNode {
-  return (
-    <label className="block">
-      <span className="mb-1 block text-xs font-medium text-secondary">{label}</span>
-      {children}
-      {error ? (
-        <span className="mt-1 block text-xs text-danger" role="alert">
-          {error}
-        </span>
-      ) : hint ? (
-        <span className="mt-1 block text-xs text-tertiary">{hint}</span>
-      ) : null}
-    </label>
-  );
-}
-
-/**
- * Add or edit one saved credential: a name, a user name, and a password or
- * an SSH key file with its passphrase. The secret is write only, like every
- * password box in this app: an empty box keeps what is saved.
- *
- * Used from the host editor ("New saved credential…") and from Preferences.
- * `protocol`, from the editor, limits the kinds to what that host can use.
- */
-export function SavedCredentialDialog({
-  initial,
-  protocol,
-  onSaved,
-  onClose,
-}: {
-  initial: SavedCredential;
-  protocol?: ProtocolKind;
-  onSaved: (c: SavedCredential) => void;
-  onClose: () => void;
-}): ReactNode {
-  const [c, setC] = useState<SavedCredential>(initial);
-  const [secret, setSecret] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const editing = initial.createdAt > 0;
-  const isKey = c.kind === "ssh-key";
-  const kinds: ReadonlyArray<readonly [SavedCredentialKind, string]> = [
-    ["password", t("User name and password")],
-    ["ssh-key", t("SSH key")],
-  ];
-  const allowed = kinds.filter(([k]) => !protocol || credentialFits({ kind: k }, protocol));
-  const patch = (p: Partial<SavedCredential>): void => setC((prev) => ({ ...prev, ...p }));
-
-  const save = async (): Promise<void> => {
-    if (!c.name.trim()) {
-      setError(t("Give it a name, so you can find it in the list."));
-      return;
-    }
-    if (isKey && !c.keyPath?.trim()) {
-      setError(t("Choose the private key file."));
-      return;
-    }
-    setBusy(true);
-    try {
-      const { saved, outcome } = await saveSavedCredential(
-        { ...c, name: c.name.trim(), domain: isKey ? null : c.domain },
-        secret,
-      );
-      // A locked store keeps the secret and writes it on unlock; the row is
-      // already saved, so the picker can use it now.
-      onSaved(saved ?? { ...c, hasSecret: c.hasSecret || Boolean(secret) });
-      if (outcome === "waiting-for-unlock") setError(null);
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Dialog title={editing ? t("Edit Saved Credential") : t("New Saved Credential")} onClose={onClose} width={480}>
-      <form
-        className="space-y-4"
-        onSubmit={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          void save();
-        }}
-      >
-        <Field label={t("Name")} hint={t("How it appears when you pick it for a host")}>
-          <input
-            data-autofocus
-            className="field"
-            value={c.name}
-            placeholder={isKey ? t("Lab key") : t("Office admin")}
-            onChange={(e) => patch({ name: e.target.value })}
-          />
-        </Field>
-        {allowed.length > 1 ? (
-          <Field label={t("Kind")}>
-            <div className="flex gap-1 rounded-md border border-subtle p-0.5" role="radiogroup" aria-label={t("Credential kind")}>
-              {allowed.map(([k, label]) => (
-                <button
-                  key={k}
-                  type="button"
-                  role="radio"
-                  aria-checked={c.kind === k}
-                  className={classNames(
-                    "flex-1 rounded-sm px-3 py-1.5 text-sm",
-                    c.kind === k ? "bg-accent/12 font-medium text-accent" : "text-secondary hover:text-primary",
-                  )}
-                  onClick={() => patch({ kind: k })}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </Field>
-        ) : null}
-        <div className={isKey ? "" : "grid grid-cols-2 gap-3"}>
-          <Field
-            label={t("User name")}
-            hint={isKey ? t("Leave blank to sign in as the same user as this computer") : t("Leave blank to be asked when you connect")}
-          >
-            <input
-              className="field"
-              value={c.username ?? ""}
-              autoComplete="off"
-              autoCapitalize="none"
-              autoCorrect="off"
-              spellCheck={false}
-              onChange={(e) => patch({ username: e.target.value })}
-            />
-          </Field>
-          {isKey ? null : (
-            <Field label={t("Domain")} hint={t("Remote Desktop only. Leave blank for a local account.")}>
-              <input
-                className="field"
-                value={c.domain ?? ""}
-                placeholder={t("Optional")}
-                autoComplete="off"
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
-                onChange={(e) => patch({ domain: e.target.value })}
-              />
-            </Field>
-          )}
-        </div>
-        {isKey ? <KeyFileField value={c.keyPath} onChange={(keyPath) => patch({ keyPath })} /> : null}
-        <Field
-          label={isKey ? t("Key passphrase") : t("Password")}
-          hint={
-            c.hasSecret && !secret
-              ? t("A secret is saved in your system keychain. Leave blank to keep it.")
-              : isKey
-                ? t("Only needed if the key itself is protected. Stored in your system keychain.")
-                : t("Stored in your system keychain, never in a file")
-          }
-        >
-          <input
-            className="field"
-            type="password"
-            value={secret}
-            placeholder={c.hasSecret ? `••••••••  ${t("(unchanged)")}` : t("Optional")}
-            autoComplete="off"
-            onChange={(e) => setSecret(e.target.value)}
-          />
-        </Field>
-        {error ? (
-          <p className="text-xs text-danger" role="alert">
-            {error}
-          </p>
-        ) : null}
-        <div className="flex justify-end gap-2 pt-1">
-          <button type="button" className="btn-secondary" onClick={onClose}>
-            {t("Cancel")}
-          </button>
-          <button type="submit" className="btn-primary" disabled={busy}>
-            {editing ? t("Save Credential") : t("Add Credential")}
-          </button>
-        </div>
-      </form>
-    </Dialog>
   );
 }

@@ -4,12 +4,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // The shell, faked at the IPC boundary.
 const calls: { cmd: string; args: Record<string, unknown> }[] = [];
+// The id `connect_session` hands back.
+let connectedAs = "s1";
 
 vi.mock("@tauri-apps/api/core", () => ({
   isTauri: () => true,
   invoke: async (cmd: string, args?: Record<string, unknown>) => {
     calls.push({ cmd, args: args ?? {} });
-    if (cmd === "connect_session") return { status: "connected", sessionId: "s1" };
+    if (cmd === "connect_session") return { status: "connected", sessionId: connectedAs };
     return null;
   },
   Channel: class {
@@ -46,6 +48,7 @@ let root: Root;
 
 beforeEach(() => {
   calls.length = 0;
+  connectedAs = "s1";
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -90,6 +93,42 @@ describe("a session saved as a host while it is connected", () => {
     await flush();
     expect(connects()).toHaveLength(2);
     expect(connects()[1].profileId).toBe("h1");
+  });
+});
+
+describe("the credential prompt's session", () => {
+  const provided = (): Record<string, unknown>[] =>
+    calls.filter((c) => c.cmd === "provide_credentials").map((c) => c.args);
+
+  it("knows the id the connect handed back, so the prompt can ask which login the host uses", async () => {
+    connectedAs = "shell-7";
+    act(() => root.render(createElement(Viewer, { params: { ...adHoc, sessionId: null } })));
+    expect(api.sessionId).toBeNull();
+    await flush();
+    expect(api.sessionId).toBe("shell-7");
+  });
+
+  it("sends where an accepted password goes, under that id", async () => {
+    connectedAs = "shell-7";
+    act(() => root.render(createElement(Viewer, { params: { ...adHoc, sessionId: null } })));
+    await flush();
+    act(() => api.submitCredentials("CORP\\alice", null, "pw", true, "vault"));
+    await flush();
+    expect(provided()).toEqual([
+      { sessionId: "shell-7", username: "CORP\\alice", domain: null, password: "pw", save: true, saveTypedLogin: "vault" },
+    ]);
+    // What the next prompt in this window starts from; the password is not kept.
+    expect(api.lastCredentialAnswer).toEqual({ username: "CORP\\alice", domain: null, save: true });
+  });
+
+  it("leaves the choice out for a caller that names none, so the shell reads save as this host", async () => {
+    act(() => root.render(createElement(Viewer, { params: adHoc })));
+    await flush();
+    act(() => api.submitCredentials(null, null, "pw", false));
+    await flush();
+    expect(provided()).toHaveLength(1);
+    expect("saveTypedLogin" in provided()[0]).toBe(false);
+    expect(provided()[0].sessionId).toBe("s1");
   });
 });
 

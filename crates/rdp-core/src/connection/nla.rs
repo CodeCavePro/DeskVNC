@@ -128,19 +128,11 @@ pub fn logon_identity(
     creds: &Credentials,
     opts: &ResolvedOptions,
 ) -> (String, String) {
-    let (user, qualified_domain) = rdp_auth::split_qualified_username(username);
-    let domain = if !qualified_domain.is_empty() {
-        qualified_domain
-    } else if user.contains('@') {
-        String::new()
-    } else {
-        creds
-            .domain
-            .clone()
-            .or_else(|| opts.domain.clone())
-            .unwrap_or_default()
-    };
-    (user, domain)
+    // The account's own domain (the prompt's, or the stored one) before
+    // the profile's: the order `rdp_auth::logon_account` is the one copy of.
+    let account =
+        rdp_auth::logon_account(username, creds.domain.as_deref(), opts.domain.as_deref());
+    (account.user, account.domain)
 }
 
 /// **The CredSSP seam.** Build the state machine `rdp-auth` owns.
@@ -512,6 +504,42 @@ f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e16
         assert_eq!(
             logon_identity("CORP\\alice", &creds, &opts),
             ("alice".to_owned(), "CORP".to_owned())
+        );
+    }
+
+    /// The logon takes its domain in `logon_account`'s order: a prefix in the
+    /// name, then the account's domain, then the profile's. An empty
+    /// account domain counts as none.
+    #[test]
+    fn logon_identity_follows_logon_account() {
+        let mut opts = resolved();
+        opts.domain = Some("PROFILE".into());
+        let mut creds = Credentials::user_pass("alice", "pw");
+        creds.domain = Some("STORED".into());
+        for (name, preferred) in [
+            ("alice", Some("STORED")),
+            ("CORP\\alice", Some("STORED")),
+            ("alice@corp.example", Some("STORED")),
+            ("alice", Some("")),
+            ("alice", None),
+        ] {
+            creds.domain = preferred.map(str::to_owned);
+            let want = rdp_auth::logon_account(name, preferred, Some("PROFILE"));
+            assert_eq!(
+                logon_identity(name, &creds, &opts),
+                (want.user, want.domain),
+                "{name} {preferred:?}"
+            );
+        }
+        creds.domain = Some("STORED".into());
+        assert_eq!(
+            logon_identity("alice", &creds, &opts),
+            ("alice".to_owned(), "STORED".to_owned())
+        );
+        creds.domain = Some(String::new());
+        assert_eq!(
+            logon_identity("alice", &creds, &opts),
+            ("alice".to_owned(), "PROFILE".to_owned())
         );
     }
 

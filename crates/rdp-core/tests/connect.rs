@@ -1891,7 +1891,9 @@ async fn a_connect_with_no_stored_password_asks_and_carries_on() {
         remote_core::CredentialKind::UsernameAndPassword
     );
     assert!(!asked[0].truncates_password);
-    assert_eq!(asked[0].username_hint.as_deref(), Some("alice"));
+    // The stored domain is folded into the hint, so the box says which
+    // account really signs in and a save keeps the domain.
+    assert_eq!(asked[0].username_hint.as_deref(), Some("CORP\\alice"));
 
     // Past the gate: the sequence ran the phases after it and the mock saw
     // the whole of them.

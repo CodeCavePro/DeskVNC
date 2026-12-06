@@ -12,22 +12,13 @@ import { useHosts } from "../state/HostsContext";
 import { useDiscovery } from "../state/DiscoveryContext";
 import { ScanButton } from "../components/ScanButton";
 import { useSettings, MAX_QUICK_CONNECT_HISTORY, type SortKey } from "../state/SettingsContext";
-import { useToasts } from "../state/ToastContext";
-import { saveCredentials } from "../lib/credentialStore";
+import { useToasts, type ToastKind } from "../state/ToastContext";
 import { devSessionId } from "../lib/devSession";
-import type { DiscoveredHost, HostGroup, HostProfile, HostTag, ProtocolKind } from "../lib/types";
-import { serializeRdpSettings } from "../lib/rdp";
+import type { DiscoveredHost, HostGroup, HostProfile, HostTag, ProtocolKind, SaveOutcome } from "../lib/types";
 import { discoveredEndpoint } from "../lib/address";
-import { serializeSshSettings } from "../lib/ssh";
 import { loadSshDefaults } from "../lib/sshDefaults";
-import { vncCredentialPayload, vncTakesUsername } from "../lib/hostDraft";
-import {
-  hostMac,
-  hostProtocol,
-  protocolLabel,
-  resolvedOsHint,
-  serializeSshTunnel,
-} from "../lib/types";
+import { hostMac, hostProtocol, isSignInError, protocolLabel, resolvedOsHint } from "../lib/types";
+import { warningText } from "../lib/signIn";
 import {
   allowsMultipleSessions,
   importRdpFile,
@@ -37,6 +28,7 @@ import {
   safeInvoke,
   safeListen,
   forgetCertificate,
+  saveHostSignIn,
   type OpenSessionOptions,
 } from "../lib/tauri";
 import { seedMockThumbnails, useMockData } from "../lib/mock";
@@ -54,8 +46,8 @@ import { Sidebar, type SidebarSelection } from "../components/Sidebar";
 import { useHostDragSelect, type DropTarget } from "../hooks/useHostDragSelect";
 import { HostTile, DiscoveredTile, addressLabel, osLabel } from "../components/HostTile";
 import { CommandPalette, type PaletteAction } from "../components/CommandPalette";
-import { HostDialog, draftFromHost, type HostDraft } from "../components/HostDialog";
-import { storeMacSessionPref } from "../lib/macSession";
+import { HostDialog, draftFromHost, type HostDraft, type HostSave } from "../components/HostDialog";
+import { SignInWithDialog } from "../components/SignInWithDialog";
 import { loadRdpDefaults } from "../lib/rdpDefaults";
 import { draftFromRdpImport } from "../lib/rdpImport";
 import { QuickConnect } from "../components/QuickConnect";
@@ -93,7 +85,7 @@ import {
   EDIT_HOST_EVENT,
   type EditHostRequest,
 } from "../lib/editHost";
-import { tn, useLanguage, useT } from "../i18n";
+import { t, tn, useLanguage, useT } from "../i18n";
 
 interface CtxMenuState {
   x: number;
@@ -124,6 +116,76 @@ interface TagMenuState {
 const TILE_MAX_WIDTH = { normal: 440, compact: 320 };
 const TILE_GAP = { normal: 16, compact: 12 };
 
+/** What the editor's Save needs from the Library around it, handed in so a test can give fakes. */
+export interface EditorSaveDeps {
+  applySavedHost: (host: HostProfile) => void;
+  setHostTags: (hostId: string, tagIds: string[]) => Promise<void>;
+  refresh: () => Promise<void>;
+  /** Close the editor. */
+  close: () => void;
+  push: (kind: ToastKind, message: string) => void;
+}
+
+/**
+ * Save the host the editor describes, and how it signs in, in one command.
+ *
+ * `save_host_sign_in` writes the host row, the login it points at, a vault
+ * item and the keychain in a fixed order, so there is no longer a password
+ * write here per protocol. What is left is what to do with the answer:
+ *
+ * - `needsChoice`: nothing was written. It goes back to the editor, which
+ *   shows the move's choices, and the same button saves again.
+ * - A `SignInError` from the vault or database stage, or a validate refusal:
+ *   rethrown, so the editor stays open with the sentence under Sign in and
+ *   keeps the marker of an item a create already made.
+ * - A keychain error with `hostSaved`: the host and its login are saved and
+ *   only the password is not, so the editor closes and a toast says so, as
+ *   a failed password write always has. Any other keychain error came
+ *   before the database step (a locked keychain, a shared login's secret
+ *   the keychain refused, a copy it could not read) and saved nothing, so
+ *   it is rethrown and what was typed stays in the editor.
+ */
+export async function saveEditedHost(
+  draft: HostDraft,
+  save: HostSave,
+  deps: EditorSaveDeps,
+): Promise<SaveOutcome | void> {
+  // The id doubles as the keychain account on the Rust side, and the shell
+  // stores the id it is given, so a new host gets a real uuid here.
+  const { favorite: _favorite, online: _online, ...profile } = {
+    ...save.host,
+    id: save.host.id || crypto.randomUUID(),
+  };
+  const name = draft.friendlyName;
+  let outcome: SaveOutcome;
+  try {
+    outcome = await saveHostSignIn(
+      profile,
+      save.plan,
+      save.gatewayPassword,
+      save.tunnelPassphrase,
+      save.deleteOwnLogin,
+    );
+  } catch (err) {
+    if (isSignInError(err) && err.hostSaved === true) {
+      await deps.refresh();
+      deps.close();
+      deps.push("danger", err.message);
+      return;
+    }
+    throw err;
+  }
+  if (outcome.status === "needsChoice") return outcome;
+  deps.applySavedHost(outcome.host);
+  // Kept until HostsContext no longer needs it: the tags are written with
+  // the host row, and this re-read puts them in the sidebar counts.
+  await deps.setHostTags(outcome.host.id, draft.tagIds);
+  deps.close();
+  deps.push("success", draft.id ? t("Host updated") : t("Added {name}", { name }));
+  for (const code of outcome.warnings) deps.push("info", warningText(code));
+  return outcome;
+}
+
 function gridCap(count: number, compact: boolean): CSSProperties | undefined {
   if (count <= 0) return undefined;
   const density = compact ? "compact" : "normal";
@@ -141,7 +203,7 @@ export function Library({
   autoAddDiscoveredId?: string | null;
   onAutoAddHandled?: () => void;
 }): ReactNode {
-  const { hosts, groups, tags, loading, saveHost, deleteHost, saveGroup, saveTag, setHostTags, setHostsGroup, addTagToHosts, removeTagFromHosts, savePassword, saveSshPassphrase, saveRdpCredentials, wakeHost, refresh, refreshThumbnail } = useHosts();
+  const { hosts, groups, tags, loading, saveHost, deleteHost, saveGroup, saveTag, setHostTags, setHostsGroup, addTagToHosts, removeTagFromHosts, applySavedHost, wakeHost, refresh, refreshThumbnail } = useHosts();
   const { discovered, scan, startScan, stopScan, listNetworks } = useDiscovery();
   const { settings, update } = useSettings();
   const { livePreviews, setLivePreviews } = useSessions();
@@ -161,6 +223,8 @@ export function Library({
   const [search, setSearch] = useState("");
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [hostDialog, setHostDialog] = useState<HostDraft | null>(null);
+  /** The hosts a "Sign in with..." is for, while its dialog is open. */
+  const [signInWith, setSignInWith] = useState<string[] | null>(null);
   const [ctxMenu, setCtxMenu] = useState<CtxMenuState | null>(null);
   const [groupMenu, setGroupMenu] = useState<GroupMenuState | null>(null);
   const [activeTagIds, setActiveTagIds] = useState<Set<string>>(new Set());
@@ -798,7 +862,7 @@ export function Library({
   selectionKeys.current = {
     overlaid:
       hostDialog !== null || paletteOpen || namePrompt !== null || ctxMenu !== null ||
-      groupMenu !== null || tagMenu !== null || groupTagDialogs !== null,
+      groupMenu !== null || tagMenu !== null || groupTagDialogs !== null || signInWith !== null,
     hasSelection: selectedIds.size > 0,
   };
 
@@ -902,12 +966,17 @@ export function Library({
     let stop: (() => void) | null = null;
     void listen<EditHostRequest>(EDIT_HOST_EVENT, (e) => {
       const host = hostsRef.current.find((h) => h.id === e.payload?.hostId);
-      if (host) editHost(host);
+      if (!host) return;
+      // In tabbed view the request comes from a session tab, which hides the
+      // library pane; the editor would open where nobody is looking. Bring
+      // the library forward first, as the File menu does.
+      selectTab(null);
+      requestAnimationFrame(() => editHost(host));
     }).then((un) => {
       stop = un;
     });
     return () => stop?.();
-  }, [editHost]);
+  }, [editHost, selectTab]);
 
   /**
    * An agent opening a machine goes through the SAME path as a click, so it
@@ -930,121 +999,24 @@ export function Library({
   }, [openSession]);
 
   const saveDraft = useCallback(
-    async (draft: HostDraft): Promise<void> => {
-      const saved = await saveHost({
-        id: draft.id,
-        friendlyName: draft.friendlyName,
-        address: draft.address,
-        port: draft.port,
-        groupId: draft.groupId,
-        osHint: draft.osHint,
-        securityPref: draft.securityPref,
-        macSession: draft.protocol === "vnc" ? storeMacSessionPref(draft.macSession) : null,
-        qualityPref: draft.qualityPref,
-        scalingMode: draft.scalingMode,
-        keyboardMode: draft.keyboardMode,
-        passthrough: draft.passthrough,
-        sshTunnel: serializeSshTunnel(draft.sshTunnel),
-        wolMac: draft.wolMac,
-        tags: draft.tagIds,
-        hasPassword: draft.hasPassword,
-        protocol: draft.protocol,
-        // An untouched settings object stores null, so the column only fills
-        // once the user actually changes something and the Rust side keeps
-        // applying its own defaults.
-        rdpSettings: draft.protocol === "rdp" ? serializeRdpSettings(draft.rdp) : null,
-        sshSettings: draft.protocol === "ssh" ? serializeSshSettings(draft.ssh) : null,
-        credentialId: draft.credentialId,
+    (draft: HostDraft, save: HostSave): Promise<SaveOutcome | void> => {
+      if (!inTauri()) {
+        // Browser dev: no shell to sign in through, so the host is kept in
+        // local state as it always was there.
+        return saveHost(save.host).then(() => {
+          setHostDialog(null);
+          push("success", draft.id ? t("Host updated") : t("Added {name}", { name: draft.friendlyName }));
+        });
+      }
+      return saveEditedHost(draft, save, {
+        applySavedHost,
+        setHostTags,
+        refresh,
+        close: () => setHostDialog(null),
+        push,
       });
-      const id = saved?.id ?? draft.id;
-      let credentialError: unknown = null;
-      if (id) {
-        // The host is saved by now. A password that could not be stored is
-        // said out loud: it used to vanish and come back as a prompt.
-        try {
-        // A host on a saved credential signs in with that one; the editor
-        // hid its own boxes, so there is nothing of its own to write.
-        if (draft.credentialId) {
-          // nothing
-        } else if (draft.protocol === "rdp") {
-          // An RDP password belongs with its user name and domain, which are
-          // three fields of one credential rather than a password on its own.
-          await saveRdpCredentials(id, {
-            user: draft.rdpUser,
-            domain: draft.rdpDomain,
-            password: draft.password,
-            gatewayPassword: draft.rdgPassword,
-          });
-        } else if (draft.protocol === "ssh") {
-          // `save_password` (Rust) already carries `sshUser` / `sshPassword`
-          // fields alongside the existing `sshPassphrase` (see
-          // `StoredCredentials` in crates/vnc-store/src/models.rs), and
-          // `connect_session` reads exactly this pair for SSH account
-          // password auth. There is no `saveSshCredentials` wrapper in
-          // HostsContext yet, only `savePassword` (hardcoded to
-          // `vncPassword`) and `saveSshPassphrase` (hardcoded to
-          // `sshPassphrase`), and HostsContext.tsx is outside this change's
-          // scope, so this calls the command directly with `safeInvoke`,
-          // already imported here, rather than adding a new context method.
-          // Only non-empty fields are sent, matching `saveRdpCredentials`'s
-          // own rule: an empty box means "keep what is stored", not "erase
-          // it", and a merge on the Rust side is what makes that true.
-          const payload: Record<string, string> = {};
-          if (draft.sshUser.trim()) payload.sshUser = draft.sshUser.trim();
-          if (draft.password) payload.sshPassword = draft.password;
-          if (Object.keys(payload).length > 0) {
-            await saveCredentials(id, payload);
-            // `saveRdpCredentials` flips `hasPassword` in local state itself
-            // after a write like this one, which needs `setHosts` and so
-            // lives in HostsContext.tsx, outside this change's scope. A
-            // refresh gets the library's key icon to the same correct end
-            // state by re-reading it from the backend instead.
-            if (payload.sshPassword) await refresh();
-          }
-        } else if (draft.protocol === "vnc") {
-          // A Mac's Screen Sharing, and the other RFB methods that sign in
-          // with an account, keep the user name beside the password in the
-          // `vencrypt*` pair, which is where `connect_session` looks first
-          // and where a post-connect save puts them too. The password only
-          // case is still `savePassword`, unchanged.
-          const payload = vncCredentialPayload(
-            draft.vncUser,
-            draft.password,
-            vncTakesUsername(draft.securityPref, draft.osHint),
-          );
-          if (payload?.vncPassword && !payload.vencryptUser && !payload.vencryptPass) {
-            await savePassword(id, payload.vncPassword);
-          } else if (payload) {
-            await saveCredentials(id, payload);
-            // Same reason as the SSH branch: the key icon is re-read rather
-            // than flipped here.
-            if (payload.vencryptPass) await refresh();
-          }
-        } else if (draft.password) {
-          await savePassword(id, draft.password);
-        }
-        if (draft.sshPassphrase) await saveSshPassphrase(id, draft.sshPassphrase);
-        } catch (err) {
-          credentialError = err;
-        }
-        await setHostTags(id, draft.tagIds);
-      }
-      setHostDialog(null);
-      if (credentialError) {
-        push(
-          "danger",
-          draft.id
-            ? t("Host updated, but its password was not saved: {error}", { error: String(credentialError) })
-            : t("Added {name}, but its password was not saved: {error}", {
-                name: draft.friendlyName,
-                error: String(credentialError),
-              }),
-        );
-      } else {
-        push("success", draft.id ? t("Host updated") : t("Added {name}", { name: draft.friendlyName }));
-      }
     },
-    [saveHost, savePassword, saveSshPassphrase, saveRdpCredentials, setHostTags, refresh, push, t],
+    [saveHost, applySavedHost, setHostTags, refresh, push, t],
   );
 
   const paletteActions = useMemo((): PaletteAction[] => {
@@ -1185,6 +1157,13 @@ export function Library({
           onSelect: () => dropOnTarget(ids, { kind: "tag", id: tag.id }),
         })),
         {
+          // One login for the whole selection, in one write: the way to
+          // point twenty machines at a new password without opening each.
+          label: t("Sign in with..."),
+          separatorAbove: true,
+          onSelect: () => setSignInWith(ids),
+        },
+        {
           label: t("Delete {count} hosts…", { count: ids.length }),
           danger: true,
           separatorAbove: true,
@@ -1235,6 +1214,10 @@ export function Library({
       {
         label: t("Edit…"),
         onSelect: () => editHost(host),
+      },
+      {
+        label: t("Sign in with..."),
+        onSelect: () => setSignInWith([host.id]),
       },
       {
         label: host.favorite ? t("Remove from Favorites") : t("Add to Favorites"),
@@ -1654,9 +1637,13 @@ export function Library({
           draft={hostDialog}
           groups={groups}
           tags={tags}
-          onSave={(d) => void saveDraft(d)}
+          hosts={hosts}
+          onSave={saveDraft}
           onClose={() => setHostDialog(null)}
         />
+      ) : null}
+      {signInWith ? (
+        <SignInWithDialog hostIds={signInWith} onClose={() => setSignInWith(null)} />
       ) : null}
       {namePrompt ? (
         <NameDialog

@@ -8,13 +8,19 @@
  * Notes that matter:
  * - The username field exists ONLY for identity-carrying methods
  *   (`kind === "username-and-password"`).
- * - "Remember" is opt-in and defaults to OFF, unless this host already has a
- *   saved password (`savedBefore`): that person opted in when they saved it.
- *   The checkbox is a *request*: the
- *   shell holds the value in memory and writes it to the keychain only after
- *   the server accepts it, so a wrong password is never persisted. Once
- *   ticked it stays ticked for the next prompt in this window, along with
- *   the user name and domain (`previous`, see `promptStart`).
+ * - One User name box, as in the host editor: `CORP\alice` stays whole and
+ *   goes out with `domain: null`; the line under the box says who the
+ *   connect signs in as. The shell joins an older caller's domain itself.
+ * - "Save this login" is opt-in for a host's own login and defaults to
+ *   "Don't save", unless this host already has a saved password
+ *   (`savedBefore`): that person opted in when they saved it. For a shared
+ *   login or a Bitwarden item the choice names what would change and for
+ *   how many hosts (`signInTarget`), and defaults to not touching anything
+ *   shared when the user name was changed or the item belongs to an
+ *   organization. The choice is a *request*: the shell holds the value in
+ *   memory and writes it only after the server accepts it, so a wrong
+ *   password is never persisted. It carries over to the next prompt in this
+ *   window, along with the user name (`previous`, see `promptStart`).
  * - The 8-character notice is a hard requirement for DES-based methods, which
  *   truncate silently, a 20-character password that "works" here would fail
  *   confusingly elsewhere.
@@ -22,20 +28,140 @@
  *   exists in JS, and it lives in state that unmounts with the dialog.
  */
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { Dialog } from "./primitives";
+import { Dialog, Select } from "./primitives";
 import { IconAlert, IconLock } from "./icons";
-import type { CredentialRequest, ProtocolKind } from "../lib/types";
+import type { CredentialRequest, ProtocolKind, SaveTypedLogin, SignInTarget, TypedLoginNotSaved } from "../lib/types";
 import { promptNeedsDomain } from "../lib/types";
-import { promptStart, splitDomainUser, type PromptAnswer } from "../lib/credentials";
-import { useT } from "../i18n";
+import { joinDomainUser, logonLine, promptStart, type PromptAnswer } from "../lib/credentials";
+import { onTypedLoginNotSaved, signInTarget } from "../lib/tauri";
+import { useToasts } from "../state/ToastContext";
+import { t, tn, useT } from "../i18n";
 
 /** DES truncation point for VncAuth / TLSVnc / X509Vnc. */
 const VNC_PASSWORD_LIMIT = 8;
+
+/** One "Save this login" choice: where an accepted password goes, and how it reads. */
+export interface SaveChoice {
+  value: SaveTypedLogin;
+  label: string;
+}
+
+/** Windows user names are not case sensitive, so neither is "the user name changed". */
+function sameUser(a: string, b: string): boolean {
+  return a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+/**
+ * Whether the vault item counts as an organization's. One that could not be
+ * described (locked, or the read failed) counts too: not knowing who else
+ * uses an item is no reason to write to it by default.
+ */
+function organizationItem(target: SignInTarget): boolean {
+  return target.organization !== null || target.state === null;
+}
+
+/**
+ * The "Save this login" choices for the login the host uses (6.8). The
+ * vault's update is left out when the write would be refused (read only,
+ * archived), and when Bitwarden hides the password, because writing one
+ * would overwrite a password the person cannot see.
+ */
+export function saveChoices(target: SignInTarget | null): SaveChoice[] {
+  const none: SaveChoice = { value: "none", label: t("Don't save") };
+  if (!target || target.kind === "own") return [none, { value: "host", label: t("Save for this host") }];
+  const name = target.name ?? "";
+  if (target.kind === "shared") {
+    return [
+      none,
+      {
+        value: "credential",
+        label: tn(target.hostCount, 'Update the shared login "{name}" (1 host)', 'Update the shared login "{name}" ({count} hosts)', {
+          name,
+        }),
+      },
+      { value: "host", label: t('Save for this host only (stops using "{name}")', { name }) },
+    ];
+  }
+  // An item that is gone, in the trash or not a login refuses the write as
+  // surely as a read only one does.
+  const canUpdate = !target.readOnly && !target.passwordHidden && (target.state === null || target.state === "usable");
+  return [
+    none,
+    ...(canUpdate
+      ? [
+          {
+            value: "vault" as const,
+            label: tn(
+              target.hostCount,
+              'Update the Bitwarden item "{name}" (1 host)',
+              'Update the Bitwarden item "{name}" ({count} hosts)',
+              { name },
+            ),
+          },
+        ]
+      : []),
+    { value: "host", label: t("Save in DeskVNC for this host only (stops using the item)") },
+  ];
+}
+
+/**
+ * Which choice the prompt starts on (6.8): a host's own login as it always
+ * has (`savedBefore`, or the last answer); a shared login's update only
+ * when the user name is the login's; a vault item's update only for a
+ * personal item with the same user name. Anything else is "Don't save":
+ * a password typed for one machine should not reach other hosts, or other
+ * people, without being asked for.
+ */
+export function defaultSaveChoice(
+  target: SignInTarget | null,
+  ownDefault: boolean,
+  userNameChanged: boolean,
+): SaveTypedLogin {
+  if (!target || target.kind === "own") return ownDefault ? "host" : "none";
+  if (target.kind === "shared") return userNameChanged ? "none" : "credential";
+  if (userNameChanged || organizationItem(target)) return "none";
+  return saveChoices(target).some((c) => c.value === "vault") ? "vault" : "none";
+}
+
+/** The toast for a `typed-login-not-saved` event. It has no action: nothing retries it (decision 11.1). */
+export function typedLoginNotSavedText(e: Pick<TypedLoginNotSaved, "code" | "message">): string {
+  if (e.code === "target-changed") return e.message;
+  return t("Bitwarden was not updated: {message}. Edit the host to save the password.", { message: e.message });
+}
+
+/**
+ * Toast a password typed at this session's prompt that could not be saved.
+ *
+ * The event arrives after the server accepted the password, by which time
+ * the prompt is gone, so this lives in the session window rather than in
+ * the prompt. Every window hears the event; only the one whose session it
+ * names says anything.
+ */
+export function useTypedLoginNotSaved(sessionId: string | null | undefined): void {
+  const { push } = useToasts();
+  useEffect(() => {
+    if (!sessionId) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void onTypedLoginNotSaved((e) => {
+      if (cancelled || e?.sessionId !== sessionId) return;
+      push("warning", typedLoginNotSavedText(e));
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [sessionId, push]);
+}
 
 export function CredentialPrompt({
   request,
   hostName,
   protocol,
+  sessionId,
   previous,
   savedBefore = false,
   onSubmit,
@@ -43,9 +169,15 @@ export function CredentialPrompt({
 }: {
   request: CredentialRequest;
   hostName: string;
+  /**
+   * The session asking, for `signInTarget`: which login the host uses, so
+   * the save choices can name it. Without it the prompt offers a host's own
+   * choices only.
+   */
+  sessionId?: string | null;
   /** The last answer given in this window, so this prompt starts from it. */
   previous?: PromptAnswer | null;
-  /** This host already has a saved password, so "Remember" starts ticked. */
+  /** This host already has a saved password, so "Save this login" starts on saving it. */
   savedBefore?: boolean;
   /** Which protocol is asking. RDP is the one that takes a logon domain. */
   protocol: ProtocolKind;
@@ -54,52 +186,73 @@ export function CredentialPrompt({
     domain: string | null,
     password: string,
     save: boolean,
+    saveTypedLogin: SaveTypedLogin,
   ) => void;
   onCancel: () => void;
 }): ReactNode {
-  const t = useT();
+  useT();
   const needsDomain = promptNeedsDomain(protocol);
   // An RDP logon is always user-first, whatever kind the request names.
   const needsUsername = needsDomain || request.kind === "username-and-password";
   // Computed once, on mount: what the person types after that is theirs.
-  const [start] = useState(() => promptStart(request.usernameHint, previous, savedBefore));
+  // One box: an older answer's separate domain is joined in front, the way
+  // the shell joins it (`qualified_username`).
+  const [start] = useState(() => {
+    const s = promptStart(request.usernameHint, previous, savedBefore);
+    return { ...s, username: joinDomainUser(s.domain || null, s.username) };
+  });
   const [username, setUsername] = useState(start.username);
-  const [domain, setDomain] = useState(start.domain);
   const [password, setPassword] = useState("");
-  const [save, setSave] = useState(start.save); // opt-in, per PRD/10 §3.4
+  const [target, setTarget] = useState<SignInTarget | null>(null);
+  // Whether `signInTarget` has said which login the host uses. Until it has
+  // (still asking, or it failed), "Save for this host" could unlink a shared
+  // login or a Bitwarden item without the prompt ever saying so, because
+  // Rust writes a host save as the host's own login. So an unknown target
+  // offers "Don't save" only, the way an organization item defaults to it.
+  const [targetKnown, setTargetKnown] = useState(!sessionId);
+  // Until the person picks one, the choice follows the default, which
+  // changes when the user name does.
+  const [picked, setPicked] = useState<SaveTypedLogin | null>(null);
   const submitted = useRef(false);
+
+  // What the host signs in with, so the choices can say what they change.
+  // No secret crosses: kind, name, host count and the item's flags.
+  useEffect(() => {
+    if (!sessionId) return;
+    let live = true;
+    void signInTarget(sessionId).then(
+      (got) => {
+        if (!live) return;
+        setTarget(got);
+        setTargetKnown(true);
+      },
+      // An ended session: nothing is known, so "Don't save" stays the only
+      // choice.
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [sessionId]);
+
+  const choices = targetKnown ? saveChoices(target) : saveChoices(null).filter((c) => c.value === "none");
+  // "Changed" is against the hint, the user name the login itself carries,
+  // not against what an earlier answer in this window prefilled.
+  const reference = request.usernameHint ?? target?.userName ?? "";
+  const userNameChanged = needsUsername && !sameUser(username, reference);
+  const fallback = targetKnown ? defaultSaveChoice(target, start.save, userNameChanged) : "none";
+  const choice = picked !== null && choices.some((c) => c.value === picked) ? picked : fallback;
 
   // A rejected attempt re-raises the prompt with a higher `attempt`. Clear the
   // password (it was wrong) and re-arm submission, but keep what the user
-  // typed for the user name, the domain and their "remember" choice. A
-  // rejected password rarely means the domain was wrong.
+  // typed for the user name and their save choice. A rejected password
+  // rarely means the user name was wrong.
   useEffect(() => {
     submitted.current = false;
     setPassword("");
   }, [request.attempt]);
 
-  /**
-   * Move a typed `CORP\alice` into the two fields.
-   *
-   * The move is visible rather than silent, so somebody who typed it sees
-   * where it went. `@` is never a separator: an RDP server accepts a UPN as
-   * the user name with an empty domain, and splitting `alice@corp.example`
-   * would fail against Entra ID and against any forest whose NetBIOS name is
-   * not the DNS label.
-   */
-  const onUsernameChange = (raw: string): void => {
-    if (!needsDomain || !raw.includes("\\")) {
-      setUsername(raw);
-      return;
-    }
-    // An explicit prefix wins even over a domain already typed by hand:
-    // typing `CORP\alice` after filling the domain box is an unambiguous
-    // correction, not an accident.
-    const split = splitDomainUser(raw);
-    setUsername(split.user);
-    if (split.domain !== null) setDomain(split.domain);
-  };
-
+  const logon = needsUsername ? logonLine(protocol, username, null, null) : null;
   const retry = request.attempt > 1;
   const truncating = request.truncatesPassword && password.length > VNC_PASSWORD_LIMIT;
 
@@ -107,12 +260,9 @@ export function CredentialPrompt({
     e.preventDefault();
     if (submitted.current || password.length === 0) return;
     submitted.current = true;
-    onSubmit(
-      needsUsername ? username : null,
-      needsDomain && domain.trim() !== "" ? domain.trim() : null,
-      password,
-      save,
-    );
+    // The whole box as the user name and no domain: the shell splits a
+    // `CORP\alice` at connect and writes it whole.
+    onSubmit(needsUsername ? username : null, null, password, choice !== "none", choice);
   };
 
   return (
@@ -175,30 +325,16 @@ export function CredentialPrompt({
               autoCapitalize="none"
               autoCorrect="off"
               spellCheck={false}
+              placeholder={needsDomain ? t("CORP\\alice or alice@corp.example") : undefined}
+              aria-describedby={logon ? "logon-line" : undefined}
               value={username}
-              onChange={(e) => onUsernameChange(e.target.value)}
+              onChange={(e) => setUsername(e.target.value)}
             />
-          </label>
-        ) : null}
-
-        {needsDomain ? (
-          <label className="block">
-            <span className="mb-1 block text-xs font-medium text-secondary">{t("Domain")}</span>
-            <input
-              className="field"
-              type="text"
-              name="domain"
-              autoComplete="off"
-              autoCapitalize="none"
-              autoCorrect="off"
-              spellCheck={false}
-              value={domain}
-              onChange={(e) => setDomain(e.target.value)}
-              aria-describedby="rdp-domain-hint"
-            />
-            <span id="rdp-domain-hint" className="mt-1 block text-xs text-tertiary">
-              {t("Leave blank for a local account, or if your user name is already an email-style name.")}
-            </span>
+            {logon ? (
+              <span id="logon-line" className="mt-1 block text-xs text-tertiary" data-testid="logon-line">
+                {logon}
+              </span>
+            ) : null}
           </label>
         ) : null}
 
@@ -235,19 +371,28 @@ export function CredentialPrompt({
           </p>
         ) : null}
 
-        <label className="flex items-start gap-2.5 text-sm text-primary">
-          <input
-            type="checkbox"
-            className="mt-0.5 accent-(--accent)"
-            checked={save}
-            onChange={(e) => setSave(e.target.checked)}
-          />
-          <span>
-            {t("Remember for this computer")}
-            <span className="block text-xs text-tertiary">
+        <label className="block">
+          <span className="mb-1 block text-xs font-medium text-secondary">{t("Save this login")}</span>
+          <Select
+            name="save-typed-login"
+            value={choice}
+            onChange={(e) => setPicked(e.target.value as SaveTypedLogin)}
+          >
+            {choices.map((c) => (
+              <option key={c.value} value={c.value}>
+                {c.label}
+              </option>
+            ))}
+          </Select>
+          {choice === "vault" && target?.organization ? (
+            <span className="mt-1 block text-xs text-tertiary" data-testid="organization-line">
+              {t("In {organization}: changes reach everyone using it.", { organization: target.organization })}
+            </span>
+          ) : choice === "host" || choice === "credential" ? (
+            <span className="mt-1 block text-xs text-tertiary">
               {t("Stored in your system keychain, never in a file. Saved only if this password works.")}
             </span>
-          </span>
+          ) : null}
         </label>
 
         <div className="flex justify-end gap-2.5 pt-1">
@@ -255,7 +400,7 @@ export function CredentialPrompt({
             {t("Cancel")}
           </button>
           <button type="submit" className="btn-primary disabled:opacity-40" disabled={!password}>
-            {t("Connect")}
+            {choice === "vault" ? t("Connect and Update Bitwarden") : t("Connect")}
           </button>
         </div>
       </form>

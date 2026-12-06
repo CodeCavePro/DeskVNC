@@ -10,7 +10,8 @@
  * disclosure already expanded, which is the same "open it expanded" rule the
  * editor applies to a setting that is already on: a setting that changes how
  * the connection is made is never reachable only by people who remember it
- * exists.
+ * exists. `"sign-in"` needs nothing extra: the Sign in section sits right
+ * under the address, so the editor opens on it.
  */
 import type { OpenSessionOptions } from "./tauri";
 
@@ -58,5 +59,5 @@ export function agentOpenOptions(ask: AgentOpenRequest): OpenSessionOptions {
 
 export interface EditHostRequest {
   hostId: string;
-  section?: "security";
+  section?: "security" | "sign-in";
 }

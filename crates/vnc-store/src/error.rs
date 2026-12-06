@@ -1,6 +1,28 @@
 /// Crate-wide result alias.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Why a password manager call failed, for the webview to choose what to
+/// offer. The message beside it is for the person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderCode {
+    Locked,
+    NotInstalled,
+    SignedOut,
+    ItemMissing,
+    NotALogin,
+    PasswordHidden,
+    NoEditPermission,
+    OrgPolicy,
+    Archived,
+    PremiumRequired,
+    InTrash,
+    ChangedElsewhere,
+    Timeout,
+    Unsupported,
+    Error,
+}
+
 /// All errors produced by `vnc-store`.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -59,4 +81,82 @@ pub enum Error {
 
     #[error("could not determine the application data directory")]
     NoDataDir,
+
+    #[error("{provider} is locked; unlock it to use the passwords it holds")]
+    ProviderLocked { provider: String },
+
+    #[error("{provider}: {message}")]
+    Provider { provider: String, message: String },
+
+    /// A password manager refusal the webview acts on by `code`. Reads the
+    /// same as [`Error::Provider`], so a message that only gained a code is
+    /// shown unchanged.
+    #[error("{provider}: {message}")]
+    ProviderFailed {
+        provider: String,
+        code: ProviderCode,
+        message: String,
+    },
+
+    /// The password manager has no way to do this (it only reads, say).
+    #[error("{provider} cannot {action}")]
+    ProviderUnsupported {
+        provider: String,
+        action: &'static str,
+    },
+
+    #[error("this version of the app knows no password manager called {0:?}")]
+    UnknownProvider(String),
+}
+
+impl Error {
+    /// The code of a password manager error, None for every other error.
+    pub fn provider_code(&self) -> Option<ProviderCode> {
+        match self {
+            Self::ProviderLocked { .. } => Some(ProviderCode::Locked),
+            Self::ProviderFailed { code, .. } => Some(*code),
+            Self::ProviderUnsupported { .. } | Self::UnknownProvider(_) => {
+                Some(ProviderCode::Unsupported)
+            }
+            Self::Provider { .. } => Some(ProviderCode::Error),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_codes_and_messages() {
+        let failed = Error::ProviderFailed {
+            provider: "Bitwarden".into(),
+            code: ProviderCode::ItemMissing,
+            message: "the item is no longer in your vault".into(),
+        };
+        assert_eq!(
+            failed.to_string(),
+            "Bitwarden: the item is no longer in your vault"
+        );
+        assert_eq!(failed.provider_code(), Some(ProviderCode::ItemMissing));
+        let unsupported = Error::ProviderUnsupported {
+            provider: "Bitwarden".into(),
+            action: "create items",
+        };
+        assert_eq!(unsupported.to_string(), "Bitwarden cannot create items");
+        assert_eq!(unsupported.provider_code(), Some(ProviderCode::Unsupported));
+        assert_eq!(
+            Error::ProviderLocked {
+                provider: "Bitwarden".into()
+            }
+            .provider_code(),
+            Some(ProviderCode::Locked)
+        );
+        assert_eq!(Error::Locked.provider_code(), None);
+        assert_eq!(
+            serde_json::to_string(&ProviderCode::NoEditPermission).unwrap(),
+            "\"no-edit-permission\""
+        );
+    }
 }

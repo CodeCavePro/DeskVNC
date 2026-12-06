@@ -29,6 +29,15 @@ pub async fn save_host(
     profile: HostProfile,
 ) -> Result<HostProfile, String> {
     let store = state.store.clone();
+    validate_host(&profile)?;
+    let returned = profile.clone();
+    super::blocking(move || store.save_host(&profile)).await?;
+    Ok(returned)
+}
+
+/// What a host row must satisfy before it is written, by `save_host` and by
+/// `signin::save_host_sign_in` alike, so the two cannot disagree.
+pub(crate) fn validate_host(profile: &HostProfile) -> Result<(), String> {
     // A Boundary computer is saved by its lasting ID, for unattended
     // access. An invitation is temporary and is never a host.
     if profile.protocol == "boundary"
@@ -36,9 +45,7 @@ pub async fn save_host(
     {
         return Err("Boundary invitations are temporary. Save a computer by its unattended ID, or start a new support connection".into());
     }
-    let returned = profile.clone();
-    super::blocking(move || store.save_host(&profile)).await?;
-    Ok(returned)
+    Ok(())
 }
 
 #[tauri::command]
